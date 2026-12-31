@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="system">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#15161a" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+<title>MAGSched</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/favicon-64.png" sizes="64x64" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header id="topbar">
+  <div class="row1">
+    <div class="scope" role="tablist" aria-label="Scope">
+      <button id="scopeMine" class="scope-btn is-active" role="tab">My Schedule</button>
+      <button id="scopeAll" class="scope-btn" role="tab">Everything</button>
+      <button id="scopeMaps" class="scope-btn" role="tab">Maps</button>
+    </div>
+    <div class="actions">
+      <button id="btnFilter" class="icon-btn" title="Filter" aria-label="Filter"><svg class="ico" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="17" x2="14" y2="17"/></svg><span id="filterDot" class="dot" hidden></span></button>
+      <button id="btnChanges" class="icon-btn" title="What changed" aria-label="What changed"><span class="ico">⟳?</span><span id="changesBadge" class="badge" hidden>0</span></button>
+      <button id="btnSettings" class="icon-btn" title="Settings" aria-label="Settings"><span class="ico">⚙</span></button>
+    </div>
+  </div>
+  <div class="row2">
+    <div id="dayBar" class="daybar"></div>
+    <div id="mapSelector" class="daybar" hidden></div>
+    <div class="zoomwrap">
+      <button id="btnNow" class="now-btn" title="Jump to now">Now</button>
+    </div>
+  </div>
+  <div id="statusline" class="statusline"></div>
+</header>
+
+<main id="main">
+  <div id="calendar" class="calendar" aria-label="Schedule calendar"></div>
+  <div id="mapView" class="mapview" hidden><img id="mapImg" alt="Venue map" draggable="false"></div>
+  <div id="emptyState" class="empty" hidden></div>
+</main>
+
+<!-- Filter panel -->
+<div id="filterPanel" class="panel" hidden aria-hidden="true">
+  <div class="panel-head">
+    <strong>Filter</strong>
+    <div>
+      <button id="filterClear" class="text-btn">Clear</button>
+      <button id="filterClose" class="icon-btn" aria-label="Close">✕</button>
+    </div>
+  </div>
+  <div class="panel-body">
+    <label class="field">
+      <span>Search text</span>
+      <input id="filterText" type="search" placeholder="name or description…" autocomplete="off">
+    </label>
+    <div class="muted small">Tap a chip once to include (✓), twice to exclude (✕), a third tap clears it.</div>
+    <div class="field">
+      <span>Event type</span>
+      <div id="filterTracks" class="chipset"></div>
+    </div>
+    <div class="field">
+      <span>Room</span>
+      <div id="filterLocations" class="chipset"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Changes panel -->
+<div id="changesPanel" class="panel" hidden aria-hidden="true">
+  <div class="panel-head">
+    <strong>What changed</strong>
+    <button id="changesClose" class="icon-btn" aria-label="Close">✕</button>
+  </div>
+  <div class="panel-body">
+    <label class="field">
+      <span>Compare</span>
+      <select id="changesRange">
+        <option value="last">Since last pull</option>
+        <option value="first">Since first pull</option>
+        <option value="custom">Between two pulls…</option>
+      </select>
+    </label>
+    <div id="customRange" class="field two" hidden>
+      <label><span>From</span><select id="changesFrom"></select></label>
+      <label><span>To</span><select id="changesTo"></select></label>
+    </div>
+    <label class="check"><input id="changesDesc" type="checkbox"> Include description-only edits</label>
+    <label class="check"><input id="changesMineOnly" type="checkbox"> Only my starred items</label>
+    <div id="changesList" class="changes-list"></div>
+  </div>
+</div>
+
+<!-- Settings panel -->
+<div id="settingsPanel" class="panel" hidden aria-hidden="true">
+  <div class="panel-head">
+    <strong>Settings</strong>
+    <button id="settingsClose" class="icon-btn" aria-label="Close">✕</button>
+  </div>
+  <div class="panel-body">
+    <div class="field">
+      <span>Theme</span>
+      <div class="segmented" id="themeSeg">
+        <button data-theme="system" class="is-active">System</button>
+        <button data-theme="light">Light</button>
+        <button data-theme="dark">Dark</button>
+      </div>
+    </div>
+    <label class="field">
+      <span>Minimum column width (px)</span>
+      <input id="minWidth" type="number" min="60" max="480" step="10">
+    </label>
+    <label class="field">
+      <span>Calendar zoom</span>
+      <div class="zoomrow"><span class="muted small">Less</span><input id="zoomRange" type="range" min="0.6" max="3.5" step="0.1"><span class="muted small">More</span></div>
+    </label>
+    <div class="field">
+      <span>Data</span>
+      <button id="btnRefresh" class="wide-btn">Refresh schedule now</button>
+      <div class="exrow">
+        <button id="btnExportFull" class="wide-btn">Export (full backup)</button>
+        <button id="btnExportPicks" class="wide-btn ghost">Export (picks only)</button>
+      </div>
+      <button id="btnImport" class="wide-btn ghost">Import from file…</button>
+      <input id="importFile" type="file" accept="application/json,.json" hidden>
+    </div>
+    <div class="field">
+      <span>Storage</span>
+      <div id="storageInfo" class="muted small"></div>
+      <div id="snapInfo" class="muted small"></div>
+    </div>
+    <div class="field">
+      <span>About</span>
+      <div class="muted small">Data from <code>schedule.magfest.net</code> (public MAGSched cache). Times shown in Eastern. This app stores everything on your device.</div>
+    </div>
+  </div>
+</div>
+
+<div id="scrim" class="scrim" hidden></div>
+
+<!-- Event detail -->
+<div id="detail" class="detail" hidden aria-hidden="true">
+  <div class="detail-card">
+    <button id="detailClose" class="icon-btn detail-close" aria-label="Close">✕</button>
+    <div id="detailBody"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>

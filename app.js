@@ -1,0 +1,796 @@
+"use strict";
+/* MAGSched — offline MAGFest schedule PWA. Vanilla JS, no deps. */
+
+const API = "https://schedule.magfest.net";
+const TZ = "America/New_York";
+const GUTTER = 54;
+const LS_PICKS = "magsched.picks";
+const LS_SET = "magsched.settings";
+
+/* ---------- tiny helpers ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const ce = (t, c) => { const e = document.createElement(t); if (c) e.className = c; return e; };
+const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
+
+const state = {
+  sessions: [], locById: {}, trkById: {}, maps: [], mapId: null,
+  picks: new Set(), settings: {},
+  snapshots: [],          // [{ts, sessions, locations, tracks, maps}] oldest->newest
+  scope: "mine",          // 'mine' | 'all' | 'maps'
+  filter: { tracks: { inc: new Set(), exc: new Set() }, locations: { inc: new Set(), exc: new Set() }, text: "" },
+  epoch: 0, horizon: 0,
+};
+
+const DEFAULTS = { theme: "system", minWidth: 150, pxPerMin: 1.3,
+  changesDesc: false, changesMineOnly: false };
+
+/* ---------- persistence: picks + settings ---------- */
+function loadLocal() {
+  try { state.picks = new Set(JSON.parse(localStorage.getItem(LS_PICKS) || "[]")); } catch { state.picks = new Set(); }
+  let s = {}; try { s = JSON.parse(localStorage.getItem(LS_SET) || "{}"); } catch {}
+  state.settings = Object.assign({}, DEFAULTS, s);
+}
+function savePicks() { try { localStorage.setItem(LS_PICKS, JSON.stringify([...state.picks])); } catch {} }
+function saveSettings() { try { localStorage.setItem(LS_SET, JSON.stringify(state.settings)); } catch {} }
+
+/* ---------- IndexedDB: snapshots ---------- */
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open("magsched", 1);
+    r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains("snapshots")) r.result.createObjectStore("snapshots", { keyPath: "ts" }); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function snapPut(snap) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction("snapshots", "readwrite");
+    tx.objectStore("snapshots").put(snap);
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  });
+}
+async function snapAll() {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const out = [];
+    const tx = db.transaction("snapshots", "readonly");
+    tx.objectStore("snapshots").openCursor().onsuccess = e => {
+      const c = e.target.result;
+      if (c) { out.push(c.value); c.continue(); } else res(out.sort((a, b) => a.ts - b.ts)); };
+    tx.onerror = () => rej(tx.error);
+  });
+}
+async function snapClear() {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction("snapshots", "readwrite");
+    tx.objectStore("snapshots").clear();
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  });
+}
+
+/* ---------- time (Eastern) ---------- */
+const _fmt = (o) => new Intl.DateTimeFormat("en-US", Object.assign({ timeZone: TZ }, o));
+const fTime = _fmt({ hour: "numeric", minute: "2-digit" });
+const fHour = _fmt({ hour: "numeric" });
+const fDay = _fmt({ weekday: "short", month: "short", day: "numeric" });
+const fParts = _fmt({ year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+function etParts(ms) {
+  const p = {}; for (const x of fParts.formatToParts(ms)) if (x.type !== "literal") p[x.type] = x.value;
+  return { y: +p.year, mo: +p.month, d: +p.day, h: +(p.hour === "24" ? 0 : p.hour), mi: +p.minute, s: +p.second };
+}
+function dateKey(ms) { const p = etParts(ms); return `${p.y}-${p.mo}-${p.d}`; }
+function etMidnight(ms) { const p = etParts(ms); return ms - ((p.h * 3600 + p.mi * 60 + p.s) * 1000); }
+const fmtTime = ms => fTime.format(ms);
+const fmtRange = (a, b) => `${fTime.format(a)} – ${fTime.format(b)}`;
+const fmtDay = ms => fDay.format(ms);
+const fmtWhen = ms => `${fDay.format(ms)}, ${fTime.format(ms)}`;
+
+/* ---------- data fetch ---------- */
+async function fetchJSON(path) {
+  const r = await fetch(`${API}${path}`, { cache: "no-store" });
+  if (!r.ok) throw new Error(`${path} → ${r.status}`);
+  return r.json();
+}
+async function pullSchedule() {
+  const [sessions, locations, tracks, maps] = await Promise.all([
+    fetchJSON("/sessions?limit=-1"), fetchJSON("/locations?limit=-1"),
+    fetchJSON("/tracks?limit=-1"), fetchJSON("/maps?limit=-1").catch(() => []),
+  ]);
+  return { ts: Date.now(), sessions, locations, tracks, maps };
+}
+
+/* ---------- adopt a snapshot as the live schedule ---------- */
+function adopt(snap) {
+  state.locById = {}; for (const l of snap.locations || []) state.locById[l.id] = l.name;
+  state.trkById = {}; for (const t of snap.tracks || []) state.trkById[t.id] = t.name;
+  state.maps = (snap.maps || []).slice().sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0));
+  if (!state.maps.some(m => m.id === state.mapId)) state.mapId = state.maps[0] ? state.maps[0].id : null;
+  state.sessions = (snap.sessions || []).map(s => ({
+    ...s, _s: Date.parse(s.start_time), _e: Date.parse(s.end_time),
+  })).filter(s => Number.isFinite(s._s) && Number.isFinite(s._e) && s._e > s._s);
+  state.sessions.sort((a, b) => a._s - b._s || b._e - a._e);
+  if (state.sessions.length) {
+    state.epoch = etHourFloor(Math.min(...state.sessions.map(s => s._s)));
+    state.horizon = Math.max(...state.sessions.map(s => s._e));
+  }
+}
+function etHourFloor(ms) { const p = etParts(ms); return ms - ((p.mi * 60 + p.s) * 1000); }
+
+/* ---------- format parsing (from plain-text description) ---------- */
+function parseFormat(desc) {
+  if (!desc) return "";
+  const m = desc.match(/^\s*Format:\s*(.+)$/im);
+  return m ? m[1].trim() : "";
+}
+function descWithoutFormat(desc) {
+  return (desc || "").replace(/^\s*Format:\s*.+$/im, "").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/* ---------- filtering ---------- */
+function matchCat(ids, g) {
+  ids = ids || [];
+  if (g.inc.size && !ids.some(x => g.inc.has(x))) return false;   // include: must match one
+  if (g.exc.size && ids.some(x => g.exc.has(x))) return false;    // exclude: must match none
+  return true;
+}
+function passesFilter(s) {
+  const f = state.filter;
+  if (!matchCat(s.tracks, f.tracks)) return false;
+  if (!matchCat(s.locations, f.locations)) return false;
+  if (f.text) {
+    const q = f.text.toLowerCase();
+    if (!(s.name || "").toLowerCase().includes(q) && !(s.description || "").toLowerCase().includes(q)) return false;
+  }
+  return true;
+}
+function visibleSessions() {
+  let list = state.sessions.filter(passesFilter);
+  if (state.scope === "mine") list = list.filter(s => state.picks.has(s.id));
+  return list;
+}
+function filterActive() {
+  const f = state.filter;
+  return f.tracks.inc.size || f.tracks.exc.size || f.locations.inc.size || f.locations.exc.size || f.text;
+}
+
+/* ---------- column packing (My Schedule) ---------- */
+function packClusters(events) {
+  // events sorted by start. Returns array of clusters; each: {cols, items:[{ev,col}]}
+  const clusters = [];
+  let cur = [], curEnd = -Infinity;
+  for (const ev of events) {
+    if (ev._s >= curEnd && cur.length) { clusters.push(packOne(cur)); cur = []; curEnd = -Infinity; }
+    cur.push(ev); curEnd = Math.max(curEnd, ev._e);
+  }
+  if (cur.length) clusters.push(packOne(cur));
+  return clusters;
+}
+function packOne(events) {
+  const colEnds = []; const items = [];
+  for (const ev of events) {
+    let col = colEnds.findIndex(end => end <= ev._s);
+    if (col === -1) { col = colEnds.length; colEnds.push(ev._e); } else colEnds[col] = ev._e;
+    items.push({ ev, col });
+  }
+  return { cols: colEnds.length, items };
+}
+
+/* ---------- rendering ---------- */
+let calEl;
+function render() {
+  if (state.scope === "maps") return;
+  const list = visibleSessions();
+  const empty = $("#emptyState");
+  if (!state.sessions.length) {
+    calEl.innerHTML = ""; empty.hidden = false;
+    empty.innerHTML = navigator.onLine
+      ? `<div>Loading the schedule…</div>`
+      : `<div>No schedule stored yet.<br>Connect once to load it, then it works offline.</div>`;
+    return;
+  }
+  empty.hidden = true;
+  const avail = Math.max(120, calEl.clientWidth - GUTTER - 2);
+  const ppm = state.settings.pxPerMin;
+  const timelineH = Math.ceil((state.horizon - state.epoch) / 60000 * ppm);
+  const yFor = ms => (ms - state.epoch) / 60000 * ppm;
+
+  const headerH = state.scope === "all" ? 30 : 0;
+  let contentW, place; // place(ev) -> {left,width} in body coords (0-based, excl gutter)
+  let laneHeads = [];
+
+  if (state.scope === "mine") {
+    const clusters = packClusters(list);
+    const maxCols = Math.max(1, ...clusters.map(c => c.cols));
+    contentW = Math.max(avail, maxCols * state.settings.minWidth);
+    const posById = new Map();
+    for (const cl of clusters) {
+      const cw = contentW / cl.cols;
+      for (const it of cl.items) posById.set(it.ev.id + "@" + it.ev._s, { left: it.col * cw, width: cw });
+    }
+    place = ev => posById.get(ev.id + "@" + ev._s);
+  } else {
+    // lanes = locations present among filtered events (+ a "no room" bucket if needed)
+    const laneIds = [];
+    const seen = new Set();
+    const noRoom = list.some(s => !(s.locations || []).length);
+    for (const s of list) for (const l of (s.locations || [])) if (!seen.has(l)) { seen.add(l); laneIds.push(l); }
+    laneIds.sort((a, b) => (state.locById[a] || a).localeCompare(state.locById[b] || b));
+    if (noRoom) { laneIds.push("__none"); }
+    const nLanes = Math.max(1, laneIds.length);
+    const laneW = nLanes * state.settings.minWidth <= avail ? avail / nLanes : state.settings.minWidth;
+    contentW = nLanes * laneW;
+    const laneIndex = new Map(laneIds.map((id, i) => [id, i]));
+    laneHeads = laneIds.map((id, i) => ({ left: i * laneW, width: laneW, name: id === "__none" ? "— (no room)" : (state.locById[id] || id) }));
+    // within-lane packing for overlapping events in the same room
+    const byLane = new Map(laneIds.map(id => [id, []]));
+    const expanded = [];
+    for (const s of list) {
+      const locs = (s.locations || []).length ? s.locations : ["__none"];
+      for (const l of locs) if (byLane.has(l)) { const rec = { ev: s, lane: l }; expanded.push(rec); byLane.get(l).push(s); }
+    }
+    const subPos = new Map();
+    for (const [id, evs] of byLane) {
+      evs.sort((a, b) => a._s - b._s || b._e - a._e);
+      for (const cl of packClusters(evs)) {
+        const sw = laneW / cl.cols;
+        for (const it of cl.items) subPos.set(id + "|" + it.ev.id, { off: it.col * sw, w: sw });
+      }
+    }
+    place = (ev, lane) => {
+      const li = laneIndex.get(lane); if (li == null) return null;
+      const sp = subPos.get(lane + "|" + ev.id) || { off: 0, w: laneW };
+      return { left: li * laneW + sp.off, width: sp.w, lane };
+    };
+    state._expanded = expanded;
+  }
+
+  // Build DOM
+  const inner = ce("div", "cal-inner");
+  inner.style.width = (GUTTER + contentW) + "px";
+  inner.style.gridTemplateColumns = `${GUTTER}px ${contentW}px`;
+  inner.style.gridTemplateRows = `${headerH}px ${timelineH}px`;
+
+  const corner = ce("div", "cal-corner"); corner.style.height = headerH + "px"; inner.appendChild(corner);
+  const head = ce("div", "cal-head"); head.style.height = headerH + "px"; inner.appendChild(head);
+  const gutter = ce("div", "cal-gutter"); inner.appendChild(gutter);
+  const body = ce("div", "cal-body"); inner.appendChild(body);
+
+  // hour lines + labels
+  const frag = document.createDocumentFragment();
+  let h = etMidnight(state.epoch); while (h < state.epoch) h += 3600000;
+  for (; h <= state.horizon; h += 3600000) {
+    const y = yFor(h);
+    const line = ce("div", "gridline hour-line"); line.style.top = y + "px"; frag.appendChild(line);
+    const lab = ce("div", "hour"); lab.style.top = y + "px";
+    const p = etParts(h);
+    lab.innerHTML = p.h === 0 ? `<b>12</b><span>AM</span>` : `${fHour.format(h).replace(/\s?[AP]M/, "")}<span>${p.h < 12 ? "AM" : "PM"}</span>`;
+    gutter.appendChild(lab);
+  }
+  body.appendChild(frag);
+
+  // day dividers
+  const days = dayList();
+  for (const dk of days) {
+    const mid = dk.mid;
+    if (mid <= state.epoch + 60000) continue;
+    const div = ce("div", "daydiv"); div.style.top = yFor(mid) + "px";
+    const span = ce("span"); span.textContent = fmtDay(mid + 3600000); div.appendChild(span);
+    body.appendChild(div);
+  }
+
+  // lane heads
+  for (const lh of laneHeads) {
+    const d = ce("div", "lane-head"); d.style.left = lh.left + "px"; d.style.width = lh.width + "px";
+    d.textContent = lh.name; d.title = lh.name; head.appendChild(d);
+  }
+
+  // events
+  const efrag = document.createDocumentFragment();
+  const renderList = state.scope === "all" ? state._expanded : list.map(ev => ({ ev, lane: null }));
+  for (const rec of renderList) {
+    const ev = rec.ev;
+    const pos = state.scope === "all" ? place(ev, rec.lane) : place(ev);
+    if (!pos) continue;
+    const top = yFor(ev._s), hgt = Math.max(16, yFor(ev._e) - yFor(ev._s));
+    const node = ce("div", "ev" + (state.picks.has(ev.id) ? " mine" : "") + (hgt < 30 ? " short" : ""));
+    node.style.cssText += `top:${top}px;left:${pos.left}px;width:${pos.width - 3}px;height:${hgt - 3}px;`;
+    const t = ce("div", "ev-t"); t.textContent = ev.name; node.appendChild(t);
+    const m = ce("div", "ev-m");
+    m.textContent = state.scope === "all" ? fmtTime(ev._s) : (roomName(ev) ? `${fmtTime(ev._s)} · ${roomName(ev)}` : fmtTime(ev._s));
+    node.appendChild(m);
+    if (state.picks.has(ev.id)) { const st = ce("span", "star"); st.textContent = "★"; node.appendChild(st); }
+    node.addEventListener("click", () => openDetail(ev));
+    efrag.appendChild(node);
+  }
+  body.appendChild(efrag);
+
+  // now line
+  const now = Date.now();
+  if (now >= state.epoch && now <= state.horizon) {
+    const nl = ce("div", "nowline"); nl.style.top = yFor(now) + "px"; body.appendChild(nl);
+  }
+
+  calEl.innerHTML = ""; calEl.appendChild(inner);
+  buildDayBar(days);
+  markCurrentDay();
+}
+function roomName(ev) {
+  const ids = ev.locations || []; if (!ids.length) return "";
+  return ids.map(i => state.locById[i] || i).join(", ");
+}
+function trackNames(ev) {
+  return (ev.tracks || []).map(i => state.trkById[i] || i).filter(Boolean);
+}
+
+/* ---------- day bar ---------- */
+function dayList() {
+  const keys = new Map();
+  for (const s of state.sessions) {
+    const k = dateKey(s._s);
+    if (!keys.has(k)) keys.set(k, { key: k, mid: etMidnight(s._s), firstStart: s._s });
+    else { const o = keys.get(k); if (s._s < o.firstStart) o.firstStart = s._s; }
+  }
+  return [...keys.values()].sort((a, b) => a.mid - b.mid);
+}
+function buildDayBar(days) {
+  const bar = $("#dayBar"); bar.innerHTML = "";
+  for (const d of days) {
+    const b = ce("button", "day-btn"); b.textContent = fmtDay(d.firstStart); b.dataset.key = d.key;
+    b.addEventListener("click", () => scrollToMs(d.firstStart));
+    bar.appendChild(b);
+  }
+}
+function markCurrentDay() {
+  const nowKey = dateKey(Date.now());
+  $$(".day-btn").forEach(b => b.classList.toggle("is-current", b.dataset.key === nowKey));
+}
+function scrollToMs(ms) {
+  const ppm = state.settings.pxPerMin;
+  const headerH = state.scope === "all" ? 30 : 0;      // body sits below the sticky lane header
+  const y = Math.max(0, (clamp(ms, state.epoch, state.horizon) - state.epoch) / 60000 * ppm + headerH - 8);
+  if (typeof calEl.scrollTo === "function") calEl.scrollTo({ top: y, behavior: "smooth" });
+  else calEl.scrollTop = y;
+}
+
+/* ---------- detail ---------- */
+function openDetail(ev) {
+  const b = $("#detailBody"); b.innerHTML = "";
+  const h = ce("h2"); h.textContent = ev.name; b.appendChild(h);
+
+  const star = ce("button", "star-btn" + (state.picks.has(ev.id) ? " on" : ""));
+  star.innerHTML = (state.picks.has(ev.id) ? "★ In my schedule" : "☆ Add to my schedule");
+  star.addEventListener("click", () => {
+    togglePick(ev.id);
+    star.classList.toggle("on", state.picks.has(ev.id));
+    star.innerHTML = state.picks.has(ev.id) ? "★ In my schedule" : "☆ Add to my schedule";
+  });
+  b.appendChild(star);
+
+  const meta = ce("div", "meta");
+  const fmt = parseFormat(ev.description);
+  const rows = [
+    ["When", `${fmtDay(ev._s)} · ${fmtRange(ev._s, ev._e)}`],
+    ["Room", roomName(ev) || "—"],
+    ["Format", fmt || "—"],
+  ];
+  for (const [k, v] of rows) {
+    const r = ce("div", "r"); const kk = ce("span", "k"); kk.textContent = k;
+    const vv = ce("span"); vv.textContent = v; r.append(kk, vv); meta.appendChild(r);
+  }
+  b.appendChild(meta);
+
+  const tn = trackNames(ev);
+  if (tn.length) {
+    const chips = ce("div", "chips");
+    for (const name of tn) { const c = ce("span", "chip"); c.textContent = name; chips.appendChild(c); }
+    b.appendChild(chips);
+  }
+  const d = ce("div", "desc"); d.textContent = descWithoutFormat(ev.description) || "No description."; b.appendChild(d);
+
+  showOverlay("#detail");
+}
+
+/* ---------- changes / diff ---------- */
+function snapMap(snap) { const m = new Map(); for (const s of snap.sessions || []) m.set(s.id, s); return m; }
+function diffSnaps(a, b, includeDesc) {
+  const A = snapMap(a), B = snapMap(b);
+  const added = [], removed = [], changed = [];
+  for (const [id, s] of B) if (!A.has(id)) added.push(s);
+  for (const [id, s] of A) if (!B.has(id)) removed.push(s);
+  for (const [id, s] of B) {
+    const o = A.get(id); if (!o) continue;
+    const fields = [];
+    if (o.name !== s.name) fields.push(["Name", o.name, s.name]);
+    if (o.start_time !== s.start_time || o.end_time !== s.end_time)
+      fields.push(["Time", `${fmtWhen(Date.parse(o.start_time))}–${fmtTime(Date.parse(o.end_time))}`,
+                           `${fmtWhen(Date.parse(s.start_time))}–${fmtTime(Date.parse(s.end_time))}`]);
+    if (JSON.stringify(o.locations) !== JSON.stringify(s.locations))
+      fields.push(["Room", locNames(o.locations, a), locNames(s.locations, b)]);
+    if (includeDesc && (o.description || "") !== (s.description || "")) fields.push(["Description", "(edited)", ""]);
+    if (fields.length) changed.push({ s, fields });
+  }
+  return { added, removed, changed };
+}
+function locNames(ids, snap) {
+  const map = {}; for (const l of snap.locations || []) map[l.id] = l.name;
+  return (ids || []).map(i => map[i] || i).join(", ") || "—";
+}
+function renderChanges() {
+  const list = $("#changesList"); list.innerHTML = "";
+  const snaps = state.snapshots;
+  if (snaps.length < 2) { list.innerHTML = `<div class="chg-empty">${snaps.length ? "Only one pull so far — this is your baseline. Changes show up after the next refresh." : "No data yet."}</div>`; return; }
+  const range = $("#changesRange").value;
+  let a, b = snaps[snaps.length - 1];
+  if (range === "first") a = snaps[0];
+  else if (range === "custom") {
+    a = snaps.find(s => s.ts === +$("#changesFrom").value) || snaps[0];
+    b = snaps.find(s => s.ts === +$("#changesTo").value) || snaps[snaps.length - 1];
+  } else a = snaps[snaps.length - 2];
+  if (a.ts === b.ts) { list.innerHTML = `<div class="chg-empty">Pick two different pulls.</div>`; return; }
+
+  const d = diffSnaps(a, b, $("#changesDesc").checked);
+  const mineOnly = $("#changesMineOnly").checked;
+  const rows = [];
+  const push = (kind, s, fields) => {
+    if (mineOnly && !state.picks.has(s.id)) return;
+    rows.push({ kind, s, fields, mine: state.picks.has(s.id), t: Date.parse(s.start_time) || 0 });
+  };
+  d.added.forEach(s => push("added", s));
+  d.removed.forEach(s => push("removed", s));
+  d.changed.forEach(c => push("changed", c.s, c.fields));
+  rows.sort((x, y) => (y.mine - x.mine) || (x.t - y.t));
+
+  const sub = ce("div", "muted small");
+  sub.textContent = `${fmtStamp(a.ts)} → ${fmtStamp(b.ts)} · ${rows.length} change${rows.length === 1 ? "" : "s"}`;
+  list.appendChild(sub);
+
+  if (!rows.length) { const e = ce("div", "chg-empty"); e.textContent = "No changes in this range."; list.appendChild(e); return; }
+  for (const r of rows) {
+    const card = ce("div", "chg" + (r.mine ? " mine" : ""));
+    const tag = ce("span", "tag " + r.kind); tag.textContent = r.kind; card.appendChild(tag);
+    if (r.mine) { const st = ce("span"); st.textContent = " ★"; st.style.color = "var(--accent)"; tag.after(st); }
+    const nm = ce("div", "nm"); nm.textContent = r.s.name; card.appendChild(nm);
+    const when = ce("div", "d"); when.textContent = fmtWhen(Date.parse(r.s.start_time)); card.appendChild(when);
+    if (r.fields) for (const [k, from, to] of r.fields) {
+      const line = ce("div", "d");
+      if (k === "Description") line.textContent = "Description edited";
+      else line.innerHTML = `${k}: <del></del> → <ins></ins>`, line.querySelector("del").textContent = from, line.querySelector("ins").textContent = to;
+      card.appendChild(line);
+    }
+    card.addEventListener("click", () => { const live = state.sessions.find(s => s.id === r.s.id); if (live) { closeOverlay(); openDetail(live); } });
+    list.appendChild(card);
+  }
+}
+function fmtStamp(ts) { return new Intl.DateTimeFormat("en-US", { timeZone: TZ, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(ts); }
+function changesSinceLastCount() {
+  if (state.snapshots.length < 2) return 0;
+  const d = diffSnaps(state.snapshots[state.snapshots.length - 2], state.snapshots[state.snapshots.length - 1], false);
+  return d.added.length + d.removed.length + d.changed.length;
+}
+
+/* ---------- picks ---------- */
+function togglePick(id) {
+  if (state.picks.has(id)) state.picks.delete(id); else state.picks.add(id);
+  savePicks(); render();
+}
+
+/* ---------- overlays ---------- */
+function showOverlay(sel) {
+  if (sel !== "#detail") { $("#scrim").hidden = false; }
+  const el = $(sel); el.hidden = false; el.setAttribute("aria-hidden", "false");
+  if (sel === "#detail") $("#scrim").hidden = false;
+}
+function closeOverlay() {
+  for (const s of ["#filterPanel", "#changesPanel", "#settingsPanel", "#detail"]) {
+    const el = $(s); el.hidden = true; el.setAttribute("aria-hidden", "true");
+  }
+  $("#scrim").hidden = true;
+}
+
+/* ---------- filter UI ---------- */
+function buildFilterUI() {
+  const tracks = usedEntities("tracks", state.trkById);
+  const locs = usedEntities("locations", state.locById);
+  const tc = $("#filterTracks"); tc.innerHTML = "";
+  for (const [id, name] of tracks) tc.appendChild(chip(id, name, state.filter.tracks));
+  const lc = $("#filterLocations"); lc.innerHTML = "";
+  for (const [id, name] of locs) lc.appendChild(chip(id, name, state.filter.locations));
+  $("#filterText").value = state.filter.text;
+}
+function usedEntities(field, nameMap) {
+  const seen = new Set();
+  for (const s of state.sessions) for (const id of (s[field] || [])) seen.add(id);
+  return [...seen].map(id => [id, nameMap[id] || id]).sort((a, b) => a[1].localeCompare(b[1]));
+}
+function chipState(g, id) { return g.inc.has(id) ? "inc" : g.exc.has(id) ? "exc" : "off"; }
+function chip(id, name, group) {
+  const c = ce("button", "chip"); c.textContent = name;
+  const paint = () => { const st = chipState(group, id); c.classList.remove("inc", "exc"); if (st !== "off") c.classList.add(st); };
+  paint();
+  c.addEventListener("click", () => {
+    if (group.inc.has(id)) { group.inc.delete(id); group.exc.add(id); }   // include -> exclude
+    else if (group.exc.has(id)) group.exc.delete(id);                     // exclude -> off
+    else group.inc.add(id);                                              // off -> include
+    paint(); updateFilterDot(); render();
+  });
+  return c;
+}
+function updateFilterDot() { $("#filterDot").hidden = !filterActive(); }
+
+/* ---------- settings UI ---------- */
+function syncSettingsUI() {
+  $$("#themeSeg button").forEach(b => b.classList.toggle("is-active", b.dataset.theme === state.settings.theme));
+  $("#minWidth").value = state.settings.minWidth;
+  $("#zoomRange").value = state.settings.pxPerMin;
+  $("#changesDesc").checked = state.settings.changesDesc;
+  $("#changesMineOnly").checked = state.settings.changesMineOnly;
+  updateStorageInfo();
+}
+async function updateStorageInfo() {
+  const el = $("#storageInfo");
+  let persisted = "unknown";
+  try { if (navigator.storage && navigator.storage.persisted) persisted = await navigator.storage.persisted() ? "granted (data is protected from automatic cleanup)" : "best-effort (may be cleared under storage pressure)"; } catch {}
+  let quota = "";
+  try { if (navigator.storage && navigator.storage.estimate) { const e = await navigator.storage.estimate(); quota = ` · using ${(e.usage/1048576).toFixed(1)} MB of ${(e.quota/1048576).toFixed(0)} MB`; } } catch {}
+  el.textContent = `Persistent storage: ${persisted}${quota}`;
+  const n = state.snapshots.length;
+  $("#snapInfo").textContent = n ? `${n} pull${n===1?"":"s"} stored · last ${fmtStamp(state.snapshots[n-1].ts)}` : "No pulls stored yet.";
+}
+
+/* ---------- theme ---------- */
+function applyTheme() {
+  document.documentElement.setAttribute("data-theme", state.settings.theme);
+  const dark = state.settings.theme === "dark" || (state.settings.theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+  $$('meta[name="theme-color"]').forEach(m => {}); // media-query metas handle it
+}
+
+/* ---------- export / import ---------- */
+function download(name, obj) {
+  const blob = new Blob([JSON.stringify(obj)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = ce("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click();
+  a.remove(); setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+function exportPicks() {
+  download(`magsched-picks-${stamp()}.json`, { kind: "magsched-backup", version: 1, exportedAt: Date.now(),
+    picks: [...state.picks], settings: state.settings });
+  toast("Exported picks + settings.");
+}
+function exportFull() {
+  const latest = state.snapshots[state.snapshots.length - 1] || null;
+  download(`magsched-backup-${stamp()}.json`, { kind: "magsched-backup", version: 1, exportedAt: Date.now(),
+    picks: [...state.picks], settings: state.settings, schedule: latest });
+  toast("Exported full backup.");
+}
+function stamp() { const p = etParts(Date.now()); return `${p.y}${String(p.mo).padStart(2,"0")}${String(p.d).padStart(2,"0")}-${String(p.h).padStart(2,"0")}${String(p.mi).padStart(2,"0")}`; }
+async function importFile(file) {
+  let data; try { data = JSON.parse(await file.text()); } catch { return toast("That file isn't valid JSON."); }
+  if (data.kind !== "magsched-backup") return toast("Not a MAGSched backup file.");
+  if (Array.isArray(data.picks)) { state.picks = new Set(data.picks); savePicks(); }
+  if (data.settings) { state.settings = Object.assign({}, DEFAULTS, data.settings); saveSettings(); applyTheme(); syncSettingsUI(); }
+  if (data.schedule && data.schedule.sessions) {
+    await snapClear();
+    const snap = data.schedule;
+    await snapPut(snap);
+    state.snapshots = [snap];
+    adopt(snap);
+    toast("Imported picks, settings, and schedule (snapshots reset to this as baseline).");
+  } else {
+    toast("Imported picks + settings.");
+  }
+  updateBadges(); render();
+}
+
+/* ---------- toast ---------- */
+let toastT;
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.hidden = false;
+  clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 2600);
+}
+
+/* ---------- refresh ---------- */
+let refreshing = false;
+async function refresh(manual) {
+  if (refreshing) return; refreshing = true;
+  setStatus(navigator.onLine ? "Refreshing…" : "Offline — showing stored schedule.");
+  if (!navigator.onLine) { refreshing = false; if (manual) toast("You're offline."); return; }
+  try {
+    const snap = await pullSchedule();
+    await snapPut(snap);
+    state.snapshots.push(snap);
+    adopt(snap);
+    buildFilterUI(); updateBadges(); render();
+    const c = changesSinceLastCount();
+    setStatus(`Updated ${fmtStamp(snap.ts)} · ${state.sessions.length} events${c ? ` · ${c} change${c===1?"":"s"} since last pull` : ""}`);
+    if (manual) toast(c ? `Refreshed — ${c} change${c===1?"":"s"}.` : "Refreshed — no changes.");
+  } catch (e) {
+    setStatus("Couldn't reach schedule.magfest.net — showing stored schedule.");
+    if (manual) toast("Refresh failed: " + e.message);
+  } finally { refreshing = false; }
+}
+function setStatus(s) { $("#statusline").textContent = s; }
+function updateBadges() {
+  const c = changesSinceLastCount();
+  const badge = $("#changesBadge");
+  badge.hidden = !c; badge.textContent = c > 99 ? "99+" : c;
+  updateFilterDot();
+  if ($("#settingsPanel").hidden === false) updateStorageInfo();
+}
+
+/* ---------- wiring ---------- */
+function wire() {
+  $("#scopeMine").addEventListener("click", () => setScope("mine"));
+  $("#scopeAll").addEventListener("click", () => setScope("all"));
+  $("#scopeMaps").addEventListener("click", () => setScope("maps"));
+  $("#btnNow").addEventListener("click", () => scrollToMs(Date.now()));
+  $("#zoomRange").addEventListener("input", e => { state.settings.pxPerMin = clamp(+e.target.value || DEFAULTS.pxPerMin, 0.6, 3.5); saveSettings(); if (state.scope !== "maps") render(); });
+
+  $("#btnFilter").addEventListener("click", () => { buildFilterUI(); showOverlay("#filterPanel"); });
+  $("#filterClose").addEventListener("click", closeOverlay);
+  $("#filterClear").addEventListener("click", () => {
+    const f = state.filter;
+    f.tracks.inc.clear(); f.tracks.exc.clear(); f.locations.inc.clear(); f.locations.exc.clear(); f.text = "";
+    buildFilterUI(); updateFilterDot(); render();
+  });
+  $("#filterText").addEventListener("input", e => { state.filter.text = e.target.value.trim(); updateFilterDot(); render(); });
+
+  $("#btnChanges").addEventListener("click", () => { buildCustomRange(); renderChanges(); showOverlay("#changesPanel"); });
+  $("#changesClose").addEventListener("click", closeOverlay);
+  $("#changesRange").addEventListener("change", () => { $("#customRange").hidden = $("#changesRange").value !== "custom"; renderChanges(); });
+  $("#changesFrom").addEventListener("change", renderChanges);
+  $("#changesTo").addEventListener("change", renderChanges);
+  $("#changesDesc").addEventListener("change", e => { state.settings.changesDesc = e.target.checked; saveSettings(); renderChanges(); });
+  $("#changesMineOnly").addEventListener("change", e => { state.settings.changesMineOnly = e.target.checked; saveSettings(); renderChanges(); });
+
+  $("#btnSettings").addEventListener("click", () => { syncSettingsUI(); showOverlay("#settingsPanel"); });
+  $("#settingsClose").addEventListener("click", closeOverlay);
+  $$("#themeSeg button").forEach(b => b.addEventListener("click", () => { state.settings.theme = b.dataset.theme; saveSettings(); applyTheme(); syncSettingsUI(); }));
+  $("#minWidth").addEventListener("change", e => { state.settings.minWidth = clamp(+e.target.value || DEFAULTS.minWidth, 60, 480); saveSettings(); render(); });
+  $("#btnRefresh").addEventListener("click", () => refresh(true));
+  $("#btnExportFull").addEventListener("click", exportFull);
+  $("#btnExportPicks").addEventListener("click", exportPicks);
+  $("#btnImport").addEventListener("click", () => $("#importFile").click());
+  $("#importFile").addEventListener("change", e => { if (e.target.files[0]) importFile(e.target.files[0]); e.target.value = ""; });
+
+  $("#detailClose").addEventListener("click", closeOverlay);
+  $("#scrim").addEventListener("click", closeOverlay);
+  window.addEventListener("keydown", e => { if (e.key === "Escape") closeOverlay(); });
+
+  let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(render, 150); });
+  window.addEventListener("online", () => { setStatus("Back online."); refresh(false); });
+  window.addEventListener("offline", () => setStatus("Offline — showing stored schedule."));
+  matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", applyTheme);
+}
+function setScope(s) {
+  state.scope = s;
+  $("#scopeMine").classList.toggle("is-active", s === "mine");
+  $("#scopeAll").classList.toggle("is-active", s === "all");
+  $("#scopeMaps").classList.toggle("is-active", s === "maps");
+  const maps = s === "maps";
+  $("#calendar").hidden = maps;
+  $("#mapView").hidden = !maps;
+  $("#dayBar").hidden = maps;
+  $("#mapSelector").hidden = !maps;
+  $("#btnNow").style.display = maps ? "none" : "";
+  if (maps) renderMap(); else render();
+}
+
+/* ---------- map view (wayfinding, option 1: no hotspots) ---------- */
+let mapScale = 1, mapTx = 0, mapTy = 0, mapBaseW = 0, mapBaseH = 0;
+function applyMap() { const img = $("#mapImg"); if (img) img.style.transform = `translate(${mapTx}px,${mapTy}px) scale(${mapScale})`; }
+function resetMapTransform() { mapScale = 1; mapTx = 0; mapTy = 0; applyMap(); }
+function clampMap() {
+  mapScale = clamp(mapScale, 1, 6);
+  const vp = $("#mapView"), img = $("#mapImg");
+  const w = mapBaseW || (img ? img.offsetWidth : 0), h = mapBaseH || (img ? img.offsetHeight : 0);
+  const maxX = Math.max(0, (w * mapScale - vp.clientWidth) / 2);
+  const maxY = Math.max(0, (h * mapScale - vp.clientHeight) / 2);
+  mapTx = clamp(mapTx, -maxX, maxX); mapTy = clamp(mapTy, -maxY, maxY);
+  if (mapScale <= 1) { mapTx = 0; mapTy = 0; }
+}
+function buildMapSelector() {
+  const sel = $("#mapSelector"); sel.innerHTML = "";
+  if (!state.mapId && state.maps.length) state.mapId = state.maps[0].id;
+  for (const m of state.maps) {
+    const b = ce("button", "day-btn" + (m.id === state.mapId ? " is-current" : ""));
+    b.textContent = m.name; b.title = m.name;
+    b.addEventListener("click", () => { state.mapId = m.id; renderMap(); });
+    sel.appendChild(b);
+  }
+  if (!state.maps.length) { const s = ce("span", "muted small"); s.textContent = "No maps in this schedule"; s.style.padding = "6px"; sel.appendChild(s); }
+}
+function renderMap() {
+  buildMapSelector();
+  const img = $("#mapImg");
+  let cap = $("#mapView .map-caption");
+  if (!cap) { cap = ce("div", "map-caption"); $("#mapView").appendChild(cap); }
+  const m = state.maps.find(x => x.id === state.mapId) || state.maps[0];
+  if (!m) { img.removeAttribute("src"); img.style.display = "none"; cap.textContent = "No maps available."; return; }
+  state.mapId = m.id; img.style.display = "";
+  const src = /^(data:|https?:)/.test(m.image) ? m.image : API + m.image;
+  if (img.getAttribute("src") !== src) img.setAttribute("src", src);
+  cap.textContent = m.name;
+  resetMapTransform();
+}
+function setupMapGestures() {
+  const vp = $("#mapView"), img = $("#mapImg");
+  if (!vp || !img) return;
+  img.addEventListener("load", () => { mapBaseW = img.offsetWidth; mapBaseH = img.offsetHeight; resetMapTransform(); });
+  const pts = new Map();
+  let last = null, startDist = 0, startScale = 1, startMid = null, startTx = 0, startTy = 0, lastTap = 0, moved = false;
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  vp.addEventListener("pointerdown", e => {
+    try { vp.setPointerCapture(e.pointerId); } catch {}
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); moved = false;
+    if (pts.size === 2) {
+      const [p, q] = [...pts.values()];
+      startDist = dist(p, q); startScale = mapScale;
+      startMid = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }; startTx = mapTx; startTy = mapTy;
+    } else last = { x: e.clientX, y: e.clientY };
+  });
+  vp.addEventListener("pointermove", e => {
+    if (!pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size === 2) {
+      const [p, q] = [...pts.values()];
+      const d = dist(p, q); if (startDist > 0) mapScale = startScale * (d / startDist);
+      const mid = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
+      mapTx = startTx + (mid.x - startMid.x); mapTy = startTy + (mid.y - startMid.y);
+      clampMap(); applyMap(); moved = true;
+    } else if (last) {
+      const dx = e.clientX - last.x, dy = e.clientY - last.y;
+      if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+      if (mapScale > 1) { mapTx += dx; mapTy += dy; clampMap(); applyMap(); }
+      last = { x: e.clientX, y: e.clientY };
+    }
+  });
+  const up = e => {
+    pts.delete(e.pointerId);
+    if (pts.size < 2) startDist = 0;
+    if (pts.size === 1) { const p = [...pts.values()][0]; last = { x: p.x, y: p.y }; }
+    if (pts.size === 0) {
+      last = null;
+      if (!moved) { const now = Date.now(); if (now - lastTap < 300) { mapScale = mapScale > 1 ? 1 : 2.5; clampMap(); applyMap(); lastTap = 0; } else lastTap = now; }
+    }
+  };
+  vp.addEventListener("pointerup", up);
+  vp.addEventListener("pointercancel", up);
+  vp.addEventListener("wheel", e => { e.preventDefault(); mapScale *= (e.deltaY < 0 ? 1.12 : 1 / 1.12); clampMap(); applyMap(); }, { passive: false });
+}
+function buildCustomRange() {
+  const from = $("#changesFrom"), to = $("#changesTo");
+  from.innerHTML = ""; to.innerHTML = "";
+  for (const s of state.snapshots) {
+    const o1 = ce("option"); o1.value = s.ts; o1.textContent = fmtStamp(s.ts); from.appendChild(o1);
+    const o2 = o1.cloneNode(true); to.appendChild(o2);
+  }
+  if (state.snapshots.length) { from.value = state.snapshots[0].ts; to.value = state.snapshots[state.snapshots.length - 1].ts; }
+  $("#customRange").hidden = $("#changesRange").value !== "custom";
+}
+
+/* ---------- init ---------- */
+async function init() {
+  calEl = $("#calendar");
+  loadLocal(); applyTheme(); wire(); setupMapGestures();
+  $("#minWidth").value = state.settings.minWidth;
+  const embed = (typeof window !== "undefined") ? window.MAGSCHED_EMBED : null;
+  try { state.snapshots = await snapAll(); } catch (e) { console.warn("idb", e); }
+  if (!state.snapshots.length && embed) state.snapshots = Array.isArray(embed.snapshots) ? embed.snapshots.slice() : [embed];
+  if (state.snapshots.length) {
+    adopt(state.snapshots[state.snapshots.length - 1]); buildFilterUI(); updateBadges();
+    setStatus(embed ? "Preview — sample data, not the live schedule." : `Stored schedule · last pull ${fmtStamp(state.snapshots[state.snapshots.length - 1].ts)}`);
+  }
+  render();
+  // scroll near "now" or first event on first paint
+  requestAnimationFrame(() => { if (state.sessions.length) scrollToMs(Math.max(state.epoch, Math.min(Date.now(), state.horizon))); });
+  if (!embed && navigator.storage && navigator.storage.persist) { try { await navigator.storage.persist(); } catch {} }
+  if (!embed) refresh(false);
+  if (!embed && "serviceWorker" in navigator) { try { await navigator.serviceWorker.register("sw.js"); } catch (e) { console.warn("sw", e); } }
+}
+if (typeof document !== "undefined" && document.getElementById) init();
+if (typeof module !== "undefined" && module.exports) module.exports = { packClusters, packOne, parseFormat, descWithoutFormat, diffSnaps, snapMap,
+  adopt, render, buildFilterUI, openDetail, setScope, renderChanges, buildCustomRange, visibleSessions, state,
+  _injectSnaps: a => { state.snapshots = a; } };
