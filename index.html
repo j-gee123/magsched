@@ -16,20 +16,26 @@
 <body>
 <header id="topbar">
   <div class="row1">
-    <div class="scope" role="tablist" aria-label="Scope">
-      <button id="scopeMine" class="scope-btn is-active" role="tab">My Schedule</button>
-      <button id="scopeAll" class="scope-btn" role="tab">Everything</button>
-      <button id="scopeMaps" class="scope-btn" role="tab">Maps</button>
-    </div>
+    <button id="btnMenu" class="icon-btn" aria-label="Open menu" title="Menu"><span class="ico">☰</span></button>
+    <div id="viewTitle" class="view-title">My Schedule</div>
     <div class="actions">
+      <div id="viewModeToggle" class="vmode" role="group" aria-label="View mode">
+        <button id="vmColumn" class="vm-btn is-active" title="Calendar view" aria-label="Calendar view">▦</button>
+        <button id="vmList" class="vm-btn" title="List view" aria-label="List view">≣</button>
+      </div>
       <button id="btnFilter" class="icon-btn" title="Filter" aria-label="Filter"><svg class="ico" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="17" x2="14" y2="17"/></svg><span id="filterDot" class="dot" hidden></span></button>
-      <button id="btnChanges" class="icon-btn" title="What changed" aria-label="What changed"><span class="ico">⟳?</span><span id="changesBadge" class="badge" hidden>0</span></button>
-      <button id="btnSettings" class="icon-btn" title="Settings" aria-label="Settings"><span class="ico">⚙</span></button>
     </div>
+  </div>
+  <div id="searchRow" class="search-row">
+    <input id="globalSearch" type="search" placeholder="Search events…" autocomplete="off">
   </div>
   <div class="row2">
     <div id="dayBar" class="daybar"></div>
     <div id="mapSelector" class="daybar" hidden></div>
+    <div id="friendsBar" class="friendsbar" hidden>
+      <button id="btnAddFriend" class="fbar-btn">+ Add friend</button>
+      <button id="btnFriendList" class="fbar-btn ghost">Friend list</button>
+    </div>
     <div class="zoomwrap">
       <button id="btnNow" class="now-btn" title="Jump to now">Now</button>
     </div>
@@ -37,8 +43,20 @@
   <div id="statusline" class="statusline"></div>
 </header>
 
+<nav id="drawer" class="drawer" hidden aria-label="Navigation">
+  <div class="drawer-head">MAGSched</div>
+  <button class="nav-item" id="navMine">My Schedule</button>
+  <button class="nav-item" id="navAll">Everything</button>
+  <button class="nav-item" id="navMaps">Maps</button>
+  <div class="nav-div"></div>
+  <button class="nav-item" id="navChangelog">Change Log<span id="changesBadge" class="badge" hidden>0</span></button>
+  <button class="nav-item" id="navSettings">Settings</button>
+  <button class="nav-item" id="navFriends">Friends</button>
+</nav>
+
 <main id="main">
   <div id="calendar" class="calendar" aria-label="Schedule calendar"></div>
+  <div id="listView" class="listview" hidden aria-label="Schedule list"></div>
   <div id="mapView" class="mapview" hidden><img id="mapImg" alt="Venue map" draggable="false"></div>
   <div id="emptyState" class="empty" hidden></div>
 </main>
@@ -53,19 +71,12 @@
     </div>
   </div>
   <div class="panel-body">
+    <div id="filterActive" class="filter-active"></div>
     <label class="field">
-      <span>Search text</span>
-      <input id="filterText" type="search" placeholder="name or description…" autocomplete="off">
+      <input id="filterSearch" type="search" placeholder="Add a type or room to filter…" autocomplete="off">
     </label>
-    <div class="muted small">Tap a chip once to include (✓), twice to exclude (✕), a third tap clears it.</div>
-    <div class="field">
-      <span>Event type</span>
-      <div id="filterTracks" class="chipset"></div>
-    </div>
-    <div class="field">
-      <span>Room</span>
-      <div id="filterLocations" class="chipset"></div>
-    </div>
+    <div class="muted small">Tap once to include (✓), twice to exclude (✕), again to clear.</div>
+    <div id="filterResults" class="filter-results"></div>
   </div>
 </div>
 
@@ -91,6 +102,11 @@
     <label class="check"><input id="changesDesc" type="checkbox"> Include description-only edits</label>
     <label class="check"><input id="changesMineOnly" type="checkbox"> Only my starred items</label>
     <div id="changesList" class="changes-list"></div>
+    <details class="manage">
+      <summary>Manage stored pulls</summary>
+      <div id="managePulls" class="manage-list"></div>
+      <button id="btnCompact" class="wide-btn ghost">Compact history (merge duplicate pulls)</button>
+    </details>
   </div>
 </div>
 
@@ -149,8 +165,43 @@
   </div>
 </div>
 
+<!-- Add friend -->
+<div id="friendsPanel" class="panel" hidden aria-hidden="true">
+  <div class="panel-head"><strong>Add a friend</strong><button id="friendsClose" class="icon-btn" aria-label="Close">✕</button></div>
+  <div class="panel-body">
+    <div class="field">
+      <span>Your code</span>
+      <div class="muted small">Have a friend scan this, or send them a screenshot of it.</div>
+      <div id="myQr" class="myqr"></div>
+    </div>
+    <div class="field">
+      <span>Add a friend's code</span>
+      <button id="btnScanCam" class="wide-btn">Scan with camera</button>
+      <button id="btnScanImg" class="wide-btn ghost">Load QR from image…</button>
+      <input id="qrFile" type="file" accept="image/*" hidden>
+      <div id="scanArea" class="scan-area" hidden>
+        <video id="scanVideo" playsinline muted></video>
+        <button id="btnScanStop" class="wide-btn ghost">Stop camera</button>
+      </div>
+      <div id="addForm" hidden>
+        <label class="field"><span>Name this friend</span><input id="friendName" type="text" placeholder="e.g. Sam" autocomplete="off"></label>
+        <button id="btnSaveFriend" class="wide-btn">Save friend</button>
+      </div>
+      <div id="scanMsg" class="muted small"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Friend list -->
+<div id="friendListPanel" class="panel" hidden aria-hidden="true">
+  <div class="panel-head"><strong>Friends</strong><button id="friendListClose" class="icon-btn" aria-label="Close">✕</button></div>
+  <div class="panel-body"><div id="friendRows" class="friend-rows"></div></div>
+</div>
+
 <div id="toast" class="toast" hidden></div>
 
+<script src="vendor/qrcode-generator.js"></script>
+<script src="vendor/jsqr.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

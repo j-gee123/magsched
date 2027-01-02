@@ -190,3 +190,98 @@ code{background:var(--panel2); padding:1px 5px; border-radius:5px; font-size:12p
 .toast{position:fixed; left:50%; bottom:calc(20px + env(safe-area-inset-bottom)); transform:translateX(-50%);
   background:var(--panel2); color:var(--text); border:1px solid var(--line); z-index:80;
   padding:10px 16px; border-radius:10px; font-size:14px; box-shadow:0 6px 20px var(--shadow); max-width:90vw}
+
+/* Manage stored pulls (Change Log) */
+.manage{margin-top:8px; border-top:1px solid var(--line); padding-top:10px}
+.manage summary{font-size:13px; color:var(--accent2); font-weight:600; cursor:pointer}
+.manage-list{display:flex; flex-direction:column; gap:6px; margin:10px 0}
+.manage-row{display:flex; align-items:center; gap:8px; border:1px solid var(--line);
+  border-radius:9px; padding:8px 10px; background:var(--panel2)}
+.mp-info{flex:1; min-width:0}
+.mp-del{border:1px solid var(--line); background:transparent; color:var(--accent);
+  border-radius:8px; padding:6px 10px; font-size:13px; font-weight:600}
+.mp-del:disabled{opacity:.4}
+.mp-warn{flex:1}
+
+/* ===== Restructure: header, drawer, list view, typeahead filter ===== */
+.view-title{font-size:17px; font-weight:700; flex:1 1 auto; min-width:0; white-space:nowrap;
+  overflow:hidden; text-overflow:ellipsis; padding:0 4px}
+.vmode{display:flex; background:var(--panel2); border-radius:9px; padding:3px; gap:2px}
+.vm-btn{border:0; background:transparent; color:var(--muted); width:34px; height:34px;
+  border-radius:7px; font-size:16px; line-height:1}
+.vm-btn.is-active{background:var(--accent); color:#fff}
+.search-row{padding:0 0 8px}
+.search-row input{background:var(--panel2); border:1px solid var(--line); color:var(--text);
+  border-radius:9px; padding:9px 12px; font-size:15px; width:100%}
+
+/* Drawer */
+.drawer{position:fixed; z-index:50; top:0; left:0; bottom:0; width:270px; max-width:82vw;
+  background:var(--panel); border-right:1px solid var(--line); box-shadow:4px 0 30px var(--shadow);
+  padding:calc(env(safe-area-inset-top) + 10px) 10px 10px; display:flex; flex-direction:column; gap:3px;
+  overflow-y:auto}
+.drawer-head{font-size:18px; font-weight:800; padding:8px 12px 12px; color:var(--text)}
+.nav-item{display:flex; align-items:center; gap:8px; border:0; background:transparent; color:var(--text);
+  text-align:left; font-size:16px; font-weight:600; padding:12px 12px; border-radius:10px; width:100%}
+.nav-item:hover{background:var(--panel2)}
+.nav-item.is-active{background:var(--accent); color:#fff}
+.nav-item .badge{position:static; margin-left:auto}
+.nav-div{height:1px; background:var(--line); margin:8px 6px}
+
+/* List view */
+.listview{position:absolute; inset:0; overflow:auto; -webkit-overflow-scrolling:touch;
+  padding-bottom:env(safe-area-inset-bottom)}
+.list-empty{padding:34px 20px; text-align:center; color:var(--muted)}
+.lday{border-bottom:1px solid var(--line)}
+.lday-head{position:sticky; top:0; z-index:2; width:100%; display:flex; justify-content:space-between;
+  align-items:center; background:var(--panel); border:0; border-bottom:1px solid var(--line);
+  color:var(--text); font-weight:700; font-size:14px; padding:9px 14px; cursor:pointer}
+.lday-meta{color:var(--muted); font-size:13px; font-weight:600}
+.lday-body{display:flex; flex-direction:column}
+.lrow{display:flex; gap:12px; align-items:flex-start; padding:11px 14px; border-bottom:1px solid var(--line);
+  background:transparent; text-align:left; width:100%; cursor:pointer}
+.lrow.mine{background:var(--block-mine)}
+.lrow-t{flex:0 0 58px; font-size:13px; font-weight:700; line-height:1.2}
+.lrow-t .muted{font-weight:500}
+.lrow-main{flex:1 1 auto; min-width:0}
+.lrow-nm{font-weight:600; line-height:1.25}
+.lrow-meta{color:var(--muted); font-size:12px; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.lrow-star{flex:0 0 auto; border:0; background:transparent; color:var(--accent); font-size:20px; line-height:1; padding:0 2px}
+.lnow{font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.06em; color:var(--now);
+  padding:4px 14px; border-top:2px solid var(--now); background:color-mix(in srgb, var(--now) 10%, transparent)}
+
+/* Typeahead filter */
+.filter-active{display:flex; flex-wrap:wrap; gap:6px; min-height:20px}
+.filter-results{display:flex; flex-direction:column; gap:2px; max-height:46vh; overflow:auto}
+.filter-group-h{font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.04em;
+  color:var(--muted); padding:10px 4px 4px}
+.filter-opt{display:flex; justify-content:space-between; align-items:center; gap:10px; border:1px solid transparent;
+  background:transparent; color:var(--text); border-radius:9px; padding:10px 12px; font-size:15px; text-align:left; width:100%}
+.filter-opt:hover{background:var(--panel2)}
+.filter-opt.inc{background:color-mix(in srgb, var(--chip-on) 16%, transparent); border-color:var(--chip-on)}
+.filter-opt.exc{border-color:var(--accent)}
+.filter-opt .fo-mark{font-weight:800}
+.filter-opt.inc .fo-mark{color:var(--chip-on)}
+.filter-opt.exc .fo-mark{color:var(--accent)}
+.filter-opt.exc .fo-name{text-decoration:line-through; color:var(--muted)}
+
+/* ===== Friends ===== */
+.friendsbar{display:flex; gap:8px; flex:1 1 auto; overflow-x:auto; scrollbar-width:none}
+.friendsbar::-webkit-scrollbar{display:none}
+.fbar-btn{flex:0 0 auto; border:1px solid var(--line); background:var(--accent); color:#fff;
+  font-weight:600; border-radius:8px; padding:7px 12px; font-size:13px}
+.fbar-btn.ghost{background:var(--panel2); color:var(--text)}
+.myqr{display:flex; justify-content:center; padding:12px; background:#fff; border-radius:12px; margin-top:4px}
+.myqr svg{width:min(60vw,240px); height:auto; display:block}
+.myqr .muted{color:#555}
+.scan-area{display:flex; flex-direction:column; gap:8px; margin-top:8px}
+.scan-area video{width:100%; border-radius:12px; background:#000; max-height:46vh; object-fit:cover}
+#addForm{margin-top:8px; display:flex; flex-direction:column; gap:8px}
+.friend-rows{display:flex; flex-direction:column; gap:8px}
+.friend-row{display:flex; align-items:center; gap:8px}
+.friend-sw{flex:0 0 auto; width:26px; height:26px; border-radius:50%; border:2px solid var(--line); cursor:pointer}
+.friend-name{flex:1 1 auto; min-width:0; background:var(--panel2); border:1px solid var(--line);
+  color:var(--text); border-radius:8px; padding:8px 10px; font-size:15px}
+.friend-cnt{flex:0 0 auto}
+.friend-vis,.friend-del{flex:0 0 auto; border:1px solid var(--line); background:var(--panel2);
+  color:var(--text); border-radius:8px; padding:7px 9px; font-size:12px; font-weight:600}
+.friend-del{color:var(--accent)}

@@ -6,6 +6,7 @@ const TZ = "America/New_York";
 const GUTTER = 54;
 const LS_PICKS = "magsched.picks";
 const LS_SET = "magsched.settings";
+const LS_CHECKED = "magsched.lastChecked";   // last refresh time (even when no changes stored)
 
 /* ---------- tiny helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -17,20 +18,36 @@ const state = {
   sessions: [], locById: {}, trkById: {}, maps: [], mapId: null,
   picks: new Set(), settings: {},
   snapshots: [],          // [{ts, sessions, locations, tracks, maps}] oldest->newest
+  lastChecked: 0,         // most recent successful refresh (even when nothing changed)
   scope: "mine",          // 'mine' | 'all' | 'maps'
   filter: { tracks: { inc: new Set(), exc: new Set() }, locations: { inc: new Set(), exc: new Set() }, text: "" },
+  listCollapsed: new Set(),
+  friends: [],            // [{id,label,color,picks:[ids],hidden}]
+  pendingPicks: null,     // picks decoded from a QR, awaiting a label
   epoch: 0, horizon: 0,
 };
 
 const DEFAULTS = { theme: "system", minWidth: 150, pxPerMin: 1.3,
-  changesDesc: false, changesMineOnly: false };
+  changesDesc: false, changesMineOnly: false, viewMode: "column" };
+const NONE_TRACK = "__notype__", NONE_LOC = "__noroom__";
+const LS_FRIENDS = "magsched.friends";
+// 10 distinct friend colors; exhausted -> gray fallback
+const FRIEND_PALETTE = ["#e5484d", "#3b82f6", "#16a34a", "#d97706", "#9333ea",
+  "#0891b2", "#db2777", "#65a30d", "#ea580c", "#4f46e5"];
+const FRIEND_GRAY = "#8a8f9c";
+const FRIEND_PREFIX = "MAGS1:";
 
 /* ---------- persistence: picks + settings ---------- */
 function loadLocal() {
   try { state.picks = new Set(JSON.parse(localStorage.getItem(LS_PICKS) || "[]")); } catch { state.picks = new Set(); }
   let s = {}; try { s = JSON.parse(localStorage.getItem(LS_SET) || "{}"); } catch {}
   state.settings = Object.assign({}, DEFAULTS, s);
+  state.lastChecked = +localStorage.getItem(LS_CHECKED) || 0;
+  try { state.friends = JSON.parse(localStorage.getItem(LS_FRIENDS) || "[]"); } catch { state.friends = []; }
+  if (!Array.isArray(state.friends)) state.friends = [];
 }
+function saveChecked(ts) { state.lastChecked = ts; try { localStorage.setItem(LS_CHECKED, String(ts)); } catch {} }
+function saveFriends() { try { localStorage.setItem(LS_FRIENDS, JSON.stringify(state.friends)); } catch {} }
 function savePicks() { try { localStorage.setItem(LS_PICKS, JSON.stringify([...state.picks])); } catch {} }
 function saveSettings() { try { localStorage.setItem(LS_SET, JSON.stringify(state.settings)); } catch {} }
 
@@ -69,6 +86,19 @@ async function snapClear() {
     tx.objectStore("snapshots").clear();
     tx.oncomplete = res; tx.onerror = () => rej(tx.error);
   });
+}
+async function snapDelete(ts) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction("snapshots", "readwrite");
+    tx.objectStore("snapshots").delete(ts);
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  });
+}
+// Two snapshots are equal when no session was added, removed, or changed (description included).
+function snapsEqual(a, b) {
+  const d = diffSnaps(a, b, true);
+  return !d.added.length && !d.removed.length && !d.changed.length;
 }
 
 /* ---------- time (Eastern) ---------- */
@@ -130,16 +160,19 @@ function descWithoutFormat(desc) {
 }
 
 /* ---------- filtering ---------- */
-function matchCat(ids, g) {
+function matchCat(ids, g, noneKey) {
   ids = ids || [];
-  if (g.inc.size && !ids.some(x => g.inc.has(x))) return false;   // include: must match one
-  if (g.exc.size && ids.some(x => g.exc.has(x))) return false;    // exclude: must match none
+  const none = ids.length === 0;
+  // include: event must have a matching tag, or (when untagged) the "none" pseudo-tag
+  if (g.inc.size && !(ids.some(x => g.inc.has(x)) || (none && g.inc.has(noneKey)))) return false;
+  // exclude: drop if it matches an excluded tag, or is untagged and "none" is excluded
+  if (g.exc.size && (ids.some(x => g.exc.has(x)) || (none && g.exc.has(noneKey)))) return false;
   return true;
 }
 function passesFilter(s) {
   const f = state.filter;
-  if (!matchCat(s.tracks, f.tracks)) return false;
-  if (!matchCat(s.locations, f.locations)) return false;
+  if (!matchCat(s.tracks, f.tracks, NONE_TRACK)) return false;
+  if (!matchCat(s.locations, f.locations, NONE_LOC)) return false;
   if (f.text) {
     const q = f.text.toLowerCase();
     if (!(s.name || "").toLowerCase().includes(q) && !(s.description || "").toLowerCase().includes(q)) return false;
@@ -147,10 +180,22 @@ function passesFilter(s) {
   return true;
 }
 function visibleSessions() {
+  if (state.scope === "friends") return friendsVisibleSessions();
   let list = state.sessions.filter(passesFilter);
   if (state.scope === "mine") list = list.filter(s => state.picks.has(s.id));
   return list;
 }
+function friendsVisibleSessions() {
+  const byId = new Map(state.sessions.map(s => [s.id, s]));
+  const map = new Map();   // sessionId -> [friend,...]
+  for (const f of state.friends) {
+    if (f.hidden) continue;
+    for (const pid of (f.picks || [])) if (byId.has(pid)) { if (!map.has(pid)) map.set(pid, []); map.get(pid).push(f); }
+  }
+  state._friendBySession = map;
+  return [...map.keys()].map(id => byId.get(id)).filter(passesFilter);
+}
+function friendsOf(id) { return (state._friendBySession && state._friendBySession.get(id)) || []; }
 function filterActive() {
   const f = state.filter;
   return f.tracks.inc.size || f.tracks.exc.size || f.locations.inc.size || f.locations.exc.size || f.text;
@@ -180,8 +225,8 @@ function packOne(events) {
 
 /* ---------- rendering ---------- */
 let calEl;
-function render() {
-  if (state.scope === "maps") return;
+function render() {   // draws the calendar (column) view only
+  if (!(isSchedule(state.scope) && viewMode() === "column")) return;
   const list = visibleSessions();
   const empty = $("#emptyState");
   if (!state.sessions.length) {
@@ -201,7 +246,7 @@ function render() {
   let contentW, place; // place(ev) -> {left,width} in body coords (0-based, excl gutter)
   let laneHeads = [];
 
-  if (state.scope === "mine") {
+  if (state.scope !== "all") {   // packed columns for My Schedule and Friends; room lanes only for Everything
     const clusters = packClusters(list);
     const maxCols = Math.max(1, ...clusters.map(c => c.cols));
     contentW = Math.max(avail, maxCols * state.settings.minWidth);
@@ -295,13 +340,16 @@ function render() {
     const pos = state.scope === "all" ? place(ev, rec.lane) : place(ev);
     if (!pos) continue;
     const top = yFor(ev._s), hgt = Math.max(16, yFor(ev._e) - yFor(ev._s));
-    const node = ce("div", "ev" + (state.picks.has(ev.id) ? " mine" : "") + (hgt < 30 ? " short" : ""));
+    const fr = state.scope === "friends" ? friendsOf(ev.id) : null;
+    const node = ce("div", "ev" + (state.scope !== "friends" && state.picks.has(ev.id) ? " mine" : "") + (hgt < 30 ? " short" : ""));
     node.style.cssText += `top:${top}px;left:${pos.left}px;width:${pos.width - 3}px;height:${hgt - 3}px;`;
+    if (fr && fr.length) node.style.borderLeftColor = fr[0].color;
     const t = ce("div", "ev-t"); t.textContent = ev.name; node.appendChild(t);
     const m = ce("div", "ev-m");
-    m.textContent = state.scope === "all" ? fmtTime(ev._s) : (roomName(ev) ? `${fmtTime(ev._s)} · ${roomName(ev)}` : fmtTime(ev._s));
+    if (fr) m.textContent = `${fmtTime(ev._s)} · ${fr.map(f => f.label).join(", ")}`;
+    else m.textContent = state.scope === "all" ? fmtTime(ev._s) : (roomName(ev) ? `${fmtTime(ev._s)} · ${roomName(ev)}` : fmtTime(ev._s));
     node.appendChild(m);
-    if (state.picks.has(ev.id)) { const st = ce("span", "star"); st.textContent = "★"; node.appendChild(st); }
+    if (state.scope !== "friends" && state.picks.has(ev.id)) { const st = ce("span", "star"); st.textContent = "★"; node.appendChild(st); }
     node.addEventListener("click", () => openDetail(ev));
     efrag.appendChild(node);
   }
@@ -339,7 +387,7 @@ function buildDayBar(days) {
   const bar = $("#dayBar"); bar.innerHTML = "";
   for (const d of days) {
     const b = ce("button", "day-btn"); b.textContent = fmtDay(d.firstStart); b.dataset.key = d.key;
-    b.addEventListener("click", () => scrollToMs(d.firstStart));
+    b.addEventListener("click", () => scrollToDay(d.firstStart));
     bar.appendChild(b);
   }
 }
@@ -464,6 +512,61 @@ function renderChanges() {
     list.appendChild(card);
   }
 }
+/* ---------- manage stored pulls (delete / compact) ---------- */
+function renderManagePulls() {
+  const el = $("#managePulls"); if (!el) return; el.innerHTML = "";
+  const snaps = state.snapshots;
+  if (!snaps.length) { el.innerHTML = '<div class="muted small">No pulls stored.</div>'; return; }
+  snaps.forEach((s, i) => {
+    const prev = snaps[i - 1];
+    let cnt = null;
+    if (prev) { const d = diffSnaps(prev, s, true); cnt = d.added.length + d.removed.length + d.changed.length; }
+    const newest = i === snaps.length - 1;
+    const row = ce("div", "manage-row");
+    const info = ce("div", "mp-info");
+    info.innerHTML = `<div>${fmtStamp(s.ts)}${newest ? " · current" : ""}</div><div class="muted small">${cnt == null ? "baseline" : cnt + " change" + (cnt === 1 ? "" : "s") + " vs previous"}</div>`;
+    row.appendChild(info);
+    const del = ce("button", "mp-del"); del.textContent = "Delete"; del.disabled = snaps.length <= 1;
+    del.addEventListener("click", () => {
+      row.innerHTML = "";
+      const warn = ce("div", "muted small mp-warn");
+      warn.textContent = newest ? "Delete current pull? Calendar reverts to the previous pull." : "Delete this pull?";
+      const yes = ce("button", "mp-del"); yes.textContent = "Delete";
+      const no = ce("button", "text-btn"); no.textContent = "Cancel";
+      yes.addEventListener("click", () => deleteSnapshot(s.ts));
+      no.addEventListener("click", renderManagePulls);
+      row.append(warn, yes, no);
+    });
+    row.appendChild(del);
+    el.appendChild(row);
+  });
+}
+async function deleteSnapshot(ts) {
+  try { await snapDelete(ts); } catch {}
+  state.snapshots = state.snapshots.filter(s => s.ts !== ts);
+  if (state.snapshots.length) adopt(state.snapshots[state.snapshots.length - 1]);
+  buildFilterUI(); updateBadges();
+  if (state.scope !== "maps") render();
+  buildCustomRange(); renderChanges(); renderManagePulls();
+  toast("Pull deleted.");
+}
+function compactKeep(snaps) {
+  const s = snaps.slice().sort((a, b) => a.ts - b.ts);
+  if (s.length < 2) return s;
+  const keep = [s[0]];
+  for (let i = 1; i < s.length; i++) if (!snapsEqual(keep[keep.length - 1], s[i])) keep.push(s[i]);
+  return keep;
+}
+async function compactSnaps() {
+  if (state.snapshots.length < 2) { toast("Nothing to compact."); return; }
+  const keep = compactKeep(state.snapshots);
+  const removed = state.snapshots.length - keep.length;
+  if (!removed) { toast("No duplicate pulls to merge."); return; }
+  await snapClear(); for (const s of keep) await snapPut(s);
+  state.snapshots = keep;
+  updateBadges(); buildCustomRange(); renderChanges(); renderManagePulls();
+  toast(`Removed ${removed} duplicate pull${removed === 1 ? "" : "s"}.`);
+}
 function fmtStamp(ts) { return new Intl.DateTimeFormat("en-US", { timeZone: TZ, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(ts); }
 function changesSinceLastCount() {
   if (state.snapshots.length < 2) return 0;
@@ -474,7 +577,7 @@ function changesSinceLastCount() {
 /* ---------- picks ---------- */
 function togglePick(id) {
   if (state.picks.has(id)) state.picks.delete(id); else state.picks.add(id);
-  savePicks(); render();
+  savePicks(); renderActive();
 }
 
 /* ---------- overlays ---------- */
@@ -484,41 +587,136 @@ function showOverlay(sel) {
   if (sel === "#detail") $("#scrim").hidden = false;
 }
 function closeOverlay() {
-  for (const s of ["#filterPanel", "#changesPanel", "#settingsPanel", "#detail"]) {
-    const el = $(s); el.hidden = true; el.setAttribute("aria-hidden", "true");
+  if (typeof stopCamera === "function") stopCamera();
+  for (const s of ["#filterPanel", "#changesPanel", "#settingsPanel", "#detail", "#friendsPanel", "#friendListPanel", "#drawer"]) {
+    const el = $(s); if (el) { el.hidden = true; el.setAttribute("aria-hidden", "true"); }
   }
   $("#scrim").hidden = true;
 }
 
-/* ---------- filter UI ---------- */
-function buildFilterUI() {
-  const tracks = usedEntities("tracks", state.trkById);
-  const locs = usedEntities("locations", state.locById);
-  const tc = $("#filterTracks"); tc.innerHTML = "";
-  for (const [id, name] of tracks) tc.appendChild(chip(id, name, state.filter.tracks));
-  const lc = $("#filterLocations"); lc.innerHTML = "";
-  for (const [id, name] of locs) lc.appendChild(chip(id, name, state.filter.locations));
-  $("#filterText").value = state.filter.text;
-}
+/* ---------- filter UI (typeahead: type → include/exclude, with active summary) ---------- */
+let filterCandidates = [];
 function usedEntities(field, nameMap) {
   const seen = new Set();
   for (const s of state.sessions) for (const id of (s[field] || [])) seen.add(id);
   return [...seen].map(id => [id, nameMap[id] || id]).sort((a, b) => a[1].localeCompare(b[1]));
 }
-function chipState(g, id) { return g.inc.has(id) ? "inc" : g.exc.has(id) ? "exc" : "off"; }
-function chip(id, name, group) {
-  const c = ce("button", "chip"); c.textContent = name;
-  const paint = () => { const st = chipState(group, id); c.classList.remove("inc", "exc"); if (st !== "off") c.classList.add(st); };
-  paint();
-  c.addEventListener("click", () => {
-    if (group.inc.has(id)) { group.inc.delete(id); group.exc.add(id); }   // include -> exclude
-    else if (group.exc.has(id)) group.exc.delete(id);                     // exclude -> off
-    else group.inc.add(id);                                              // off -> include
-    paint(); updateFilterDot(); render();
-  });
-  return c;
+function buildFilterUI() {   // recompute candidate index, then paint active + results
+  filterCandidates = [];
+  filterCandidates.push({ id: NONE_TRACK, name: "No type", group: "track" });
+  for (const [id, name] of usedEntities("tracks", state.trkById)) filterCandidates.push({ id, name, group: "track" });
+  filterCandidates.push({ id: NONE_LOC, name: "No room", group: "loc" });
+  for (const [id, name] of usedEntities("locations", state.locById)) filterCandidates.push({ id, name, group: "loc" });
+  renderFilterActive();
+  const si = $("#filterSearch"); renderFilterResults(si ? si.value : "");
+}
+function groupOf(g) { return g === "track" ? state.filter.tracks : state.filter.locations; }
+function candState(c) { const g = groupOf(c.group); return g.inc.has(c.id) ? "inc" : g.exc.has(c.id) ? "exc" : "off"; }
+function cycleCand(c) {
+  const g = groupOf(c.group);
+  if (g.inc.has(c.id)) { g.inc.delete(c.id); g.exc.add(c.id); }
+  else if (g.exc.has(c.id)) g.exc.delete(c.id);
+  else g.inc.add(c.id);
+  renderFilterActive(); const si = $("#filterSearch"); renderFilterResults(si ? si.value : "");
+  updateFilterDot(); if (isSchedule(state.scope)) renderActive();
+}
+function renderFilterActive() {
+  const el = $("#filterActive"); if (!el) return; el.innerHTML = "";
+  const active = filterCandidates.filter(c => candState(c) !== "off");
+  if (!active.length) { el.innerHTML = '<div class="muted small">No filters active.</div>'; return; }
+  for (const c of active) {
+    const st = candState(c);
+    const chip = ce("button", "chip " + st); chip.textContent = c.name;
+    chip.title = (c.group === "track" ? "Type" : "Room") + " — tap to cycle";
+    chip.addEventListener("click", () => cycleCand(c));
+    el.appendChild(chip);
+  }
+}
+function renderFilterResults(q) {
+  const el = $("#filterResults"); if (!el) return; el.innerHTML = "";
+  q = (q || "").toLowerCase().trim();
+  let list = q ? filterCandidates.filter(c => c.name.toLowerCase().includes(q)) : filterCandidates;
+  list = list.slice(0, 80);
+  if (!list.length) { el.innerHTML = '<div class="muted small">No matches.</div>'; return; }
+  let lastGroup = null;
+  for (const c of list) {
+    if (c.group !== lastGroup) { const h = ce("div", "filter-group-h"); h.textContent = c.group === "track" ? "Event type" : "Room"; el.appendChild(h); lastGroup = c.group; }
+    const st = candState(c);
+    const row = ce("button", "filter-opt" + (st !== "off" ? " " + st : ""));
+    const nm = ce("span", "fo-name"); nm.textContent = c.name;
+    const mk = ce("span", "fo-mark"); mk.textContent = st === "inc" ? "✓" : st === "exc" ? "✕" : "";
+    row.append(nm, mk);
+    row.addEventListener("click", () => cycleCand(c));
+    el.appendChild(row);
+  }
 }
 function updateFilterDot() { $("#filterDot").hidden = !filterActive(); }
+
+/* ---------- list view ---------- */
+function scrollToDay(ms) {
+  if (isSchedule(state.scope) && viewMode() === "list") scrollListToDay(dateKey(ms));
+  else scrollToMs(ms);
+}
+function scrollListToDay(key) {
+  const el = $("#listView").querySelector(`.lday[data-day="${key}"]`);
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function renderList() {
+  const host = $("#listView"); host.innerHTML = "";
+  const empty = $("#emptyState");
+  if (!state.sessions.length) {
+    empty.hidden = false;
+    empty.innerHTML = navigator.onLine ? `<div>Loading the schedule…</div>` : `<div>No schedule stored yet.<br>Connect once to load it, then it works offline.</div>`;
+    return;
+  }
+  empty.hidden = true;
+  const days = dayList(); buildDayBar(days); markCurrentDay();
+  const list = visibleSessions().slice().sort((a, b) => a._s - b._s || a._e - b._e);
+  if (!list.length) { host.innerHTML = '<div class="list-empty">No events match.</div>'; return; }
+  const groups = new Map();
+  for (const s of list) { const k = dateKey(s._s); if (!groups.has(k)) groups.set(k, { key: k, items: [] }); groups.get(k).items.push(s); }
+  const now = Date.now(), nowKey = dateKey(now);
+  const frag = document.createDocumentFragment();
+  for (const g of groups.values()) {
+    const sec = ce("div", "lday"); sec.dataset.day = g.key;
+    const collapsed = state.listCollapsed.has(g.key);
+    const head = ce("button", "lday-head" + (collapsed ? " collapsed" : ""));
+    head.innerHTML = `<span class="lday-title">${fmtDay(g.items[0]._s)}</span><span class="lday-meta">${g.items.length} · ${collapsed ? "▸" : "▾"}</span>`;
+    head.addEventListener("click", () => { if (state.listCollapsed.has(g.key)) state.listCollapsed.delete(g.key); else state.listCollapsed.add(g.key); renderList(); });
+    sec.appendChild(head);
+    if (!collapsed) {
+      const body = ce("div", "lday-body");
+      let nowIn = false;
+      for (const s of g.items) {
+        if (!nowIn && g.key === nowKey && s._s > now) { const nd = ce("div", "lnow"); nd.textContent = "now"; body.appendChild(nd); nowIn = true; }
+        body.appendChild(listRow(s));
+      }
+      sec.appendChild(body);
+    }
+    frag.appendChild(sec);
+  }
+  host.appendChild(frag);
+}
+function listRow(s) {
+  const fr = state.scope === "friends" ? friendsOf(s.id) : null;
+  const row = ce("div", "lrow" + (state.scope !== "friends" && state.picks.has(s.id) ? " mine" : ""));
+  if (fr && fr.length) row.style.borderLeft = `4px solid ${fr[0].color}`;
+  const t = ce("div", "lrow-t"); t.innerHTML = `<div>${fmtTime(s._s)}</div><div class="muted">${fmtTime(s._e)}</div>`;
+  const main = ce("div", "lrow-main");
+  const nm = ce("div", "lrow-nm"); nm.textContent = s.name; main.appendChild(nm);
+  const meta = ce("div", "lrow-meta");
+  meta.textContent = fr ? `${roomName(s) ? roomName(s) + " · " : ""}${fr.map(f => f.label).join(", ")}`
+    : [roomName(s), trackNames(s).join(", ")].filter(Boolean).join(" · ");
+  main.appendChild(meta);
+  row.append(t, main);
+  if (state.scope !== "friends") {
+    const star = ce("button", "lrow-star"); star.textContent = state.picks.has(s.id) ? "★" : "☆"; star.setAttribute("aria-label", "Toggle star");
+    star.addEventListener("click", ev => { ev.stopPropagation(); togglePick(s.id); });
+    row.appendChild(star);
+  }
+  row.addEventListener("click", () => openDetail(s));
+  return row;
+}
 
 /* ---------- settings UI ---------- */
 function syncSettingsUI() {
@@ -537,7 +735,9 @@ async function updateStorageInfo() {
   try { if (navigator.storage && navigator.storage.estimate) { const e = await navigator.storage.estimate(); quota = ` · using ${(e.usage/1048576).toFixed(1)} MB of ${(e.quota/1048576).toFixed(0)} MB`; } } catch {}
   el.textContent = `Persistent storage: ${persisted}${quota}`;
   const n = state.snapshots.length;
-  $("#snapInfo").textContent = n ? `${n} pull${n===1?"":"s"} stored · last ${fmtStamp(state.snapshots[n-1].ts)}` : "No pulls stored yet.";
+  const lastChange = n ? `last change ${fmtStamp(state.snapshots[n-1].ts)}` : "no changes stored";
+  const checked = state.lastChecked ? ` · last checked ${fmtStamp(state.lastChecked)}` : "";
+  $("#snapInfo").textContent = n ? `${n} version${n===1?"":"s"} stored · ${lastChange}${checked}` : `No pulls stored yet.${checked}`;
 }
 
 /* ---------- theme ---------- */
@@ -599,13 +799,22 @@ async function refresh(manual) {
   if (!navigator.onLine) { refreshing = false; if (manual) toast("You're offline."); return; }
   try {
     const snap = await pullSchedule();
+    const latest = state.snapshots[state.snapshots.length - 1];
+    saveChecked(snap.ts);
+    if (latest && snapsEqual(latest, snap)) {
+      // No differences since the last pull — don't persist a duplicate version.
+      adopt(latest); buildFilterUI(); updateBadges(); render();
+      setStatus(`Checked ${fmtStamp(snap.ts)} · no changes · ${state.sessions.length} events`);
+      if (manual) toast("Refreshed — no changes.");
+      return;
+    }
     await snapPut(snap);
     state.snapshots.push(snap);
     adopt(snap);
     buildFilterUI(); updateBadges(); render();
     const c = changesSinceLastCount();
     setStatus(`Updated ${fmtStamp(snap.ts)} · ${state.sessions.length} events${c ? ` · ${c} change${c===1?"":"s"} since last pull` : ""}`);
-    if (manual) toast(c ? `Refreshed — ${c} change${c===1?"":"s"}.` : "Refreshed — no changes.");
+    if (manual) toast(c ? `Refreshed — ${c} change${c===1?"":"s"}.` : "Refreshed — schedule updated.");
   } catch (e) {
     setStatus("Couldn't reach schedule.magfest.net — showing stored schedule.");
     if (manual) toast("Refresh failed: " + e.message);
@@ -622,60 +831,109 @@ function updateBadges() {
 
 /* ---------- wiring ---------- */
 function wire() {
-  $("#scopeMine").addEventListener("click", () => setScope("mine"));
-  $("#scopeAll").addEventListener("click", () => setScope("all"));
-  $("#scopeMaps").addEventListener("click", () => setScope("maps"));
-  $("#btnNow").addEventListener("click", () => scrollToMs(Date.now()));
-  $("#zoomRange").addEventListener("input", e => { state.settings.pxPerMin = clamp(+e.target.value || DEFAULTS.pxPerMin, 0.6, 3.5); saveSettings(); if (state.scope !== "maps") render(); });
+  // nav drawer
+  $("#btnMenu").addEventListener("click", openDrawer);
+  $("#navMine").addEventListener("click", () => navTo("mine"));
+  $("#navAll").addEventListener("click", () => navTo("all"));
+  $("#navMaps").addEventListener("click", () => navTo("maps"));
+  $("#navChangelog").addEventListener("click", () => navTo("changelog"));
+  $("#navSettings").addEventListener("click", () => navTo("settings"));
+  const navFr = $("#navFriends"); if (navFr) navFr.addEventListener("click", () => navTo("friends"));
 
+  // view mode + day nav + search
+  $("#vmColumn").addEventListener("click", () => setViewMode("column"));
+  $("#vmList").addEventListener("click", () => setViewMode("list"));
+  $("#btnNow").addEventListener("click", () => scrollToDay(Date.now()));
+  $("#zoomRange").addEventListener("input", e => { state.settings.pxPerMin = clamp(+e.target.value || DEFAULTS.pxPerMin, 0.6, 3.5); saveSettings(); if (isSchedule(state.scope)) renderActive(); });
+  $("#globalSearch").addEventListener("input", e => { state.filter.text = e.target.value.trim(); updateFilterDot(); if (isSchedule(state.scope)) renderActive(); });
+
+  // filter (typeahead)
   $("#btnFilter").addEventListener("click", () => { buildFilterUI(); showOverlay("#filterPanel"); });
   $("#filterClose").addEventListener("click", closeOverlay);
+  $("#filterSearch").addEventListener("input", e => renderFilterResults(e.target.value));
   $("#filterClear").addEventListener("click", () => {
     const f = state.filter;
-    f.tracks.inc.clear(); f.tracks.exc.clear(); f.locations.inc.clear(); f.locations.exc.clear(); f.text = "";
-    buildFilterUI(); updateFilterDot(); render();
+    f.tracks.inc.clear(); f.tracks.exc.clear(); f.locations.inc.clear(); f.locations.exc.clear();
+    renderFilterActive(); renderFilterResults($("#filterSearch").value); updateFilterDot(); if (isSchedule(state.scope)) renderActive();
   });
-  $("#filterText").addEventListener("input", e => { state.filter.text = e.target.value.trim(); updateFilterDot(); render(); });
 
-  $("#btnChanges").addEventListener("click", () => { buildCustomRange(); renderChanges(); showOverlay("#changesPanel"); });
+  // change log
   $("#changesClose").addEventListener("click", closeOverlay);
+  $("#btnCompact").addEventListener("click", compactSnaps);
   $("#changesRange").addEventListener("change", () => { $("#customRange").hidden = $("#changesRange").value !== "custom"; renderChanges(); });
   $("#changesFrom").addEventListener("change", renderChanges);
   $("#changesTo").addEventListener("change", renderChanges);
   $("#changesDesc").addEventListener("change", e => { state.settings.changesDesc = e.target.checked; saveSettings(); renderChanges(); });
   $("#changesMineOnly").addEventListener("change", e => { state.settings.changesMineOnly = e.target.checked; saveSettings(); renderChanges(); });
 
-  $("#btnSettings").addEventListener("click", () => { syncSettingsUI(); showOverlay("#settingsPanel"); });
+  // settings
   $("#settingsClose").addEventListener("click", closeOverlay);
   $$("#themeSeg button").forEach(b => b.addEventListener("click", () => { state.settings.theme = b.dataset.theme; saveSettings(); applyTheme(); syncSettingsUI(); }));
-  $("#minWidth").addEventListener("change", e => { state.settings.minWidth = clamp(+e.target.value || DEFAULTS.minWidth, 60, 480); saveSettings(); render(); });
+  $("#minWidth").addEventListener("change", e => { state.settings.minWidth = clamp(+e.target.value || DEFAULTS.minWidth, 60, 480); saveSettings(); if (isSchedule(state.scope)) renderActive(); });
   $("#btnRefresh").addEventListener("click", () => refresh(true));
   $("#btnExportFull").addEventListener("click", exportFull);
   $("#btnExportPicks").addEventListener("click", exportPicks);
   $("#btnImport").addEventListener("click", () => $("#importFile").click());
   $("#importFile").addEventListener("change", e => { if (e.target.files[0]) importFile(e.target.files[0]); e.target.value = ""; });
 
+  // friends
+  $("#btnAddFriend").addEventListener("click", () => { renderMyQr(); $("#addForm").hidden = true; $("#scanMsg").textContent = ""; state.pendingPicks = null; showOverlay("#friendsPanel"); });
+  $("#btnFriendList").addEventListener("click", () => { renderFriendList(); showOverlay("#friendListPanel"); });
+  $("#friendsClose").addEventListener("click", () => { stopCamera(); closeOverlay(); });
+  $("#friendListClose").addEventListener("click", closeOverlay);
+  $("#btnScanCam").addEventListener("click", startCamera);
+  $("#btnScanStop").addEventListener("click", stopCamera);
+  $("#btnScanImg").addEventListener("click", () => $("#qrFile").click());
+  $("#qrFile").addEventListener("change", async e => { const file = e.target.files[0]; e.target.value = ""; if (!file) return; $("#scanMsg").textContent = "Reading image…"; const data = await decodeImageFile(file); if (data) onQrDecoded(data); else $("#scanMsg").textContent = "No QR code found in that image."; });
+  $("#btnSaveFriend").addEventListener("click", saveFriendFromForm);
+
+  // overlays
   $("#detailClose").addEventListener("click", closeOverlay);
   $("#scrim").addEventListener("click", closeOverlay);
   window.addEventListener("keydown", e => { if (e.key === "Escape") closeOverlay(); });
 
-  let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(render, 150); });
+  let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(renderActive, 150); });
   window.addEventListener("online", () => { setStatus("Back online."); refresh(false); });
   window.addEventListener("offline", () => setStatus("Offline — showing stored schedule."));
   matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", applyTheme);
 }
+function openDrawer() { $("#drawer").hidden = false; $("#scrim").hidden = false; }
+function navTo(v) {
+  $("#drawer").hidden = true;
+  if (v === "changelog") { buildCustomRange(); renderChanges(); renderManagePulls(); showOverlay("#changesPanel"); return; }
+  if (v === "settings") { syncSettingsUI(); showOverlay("#settingsPanel"); return; }
+  setScope(v); $("#scrim").hidden = true;
+}
+const SCHED = new Set(["mine", "all", "friends"]);
+function isSchedule(v) { return SCHED.has(v); }
+function viewMode() { return state.settings.viewMode === "list" ? "list" : "column"; }
+function setViewMode(mode) {
+  state.settings.viewMode = mode === "list" ? "list" : "column"; saveSettings();
+  $("#vmColumn").classList.toggle("is-active", viewMode() === "column");
+  $("#vmList").classList.toggle("is-active", viewMode() === "list");
+  renderActive();
+}
+function renderActive() {
+  const v = state.scope, sched = isSchedule(v), list = sched && viewMode() === "list";
+  $("#calendar").hidden = !(sched && viewMode() === "column");
+  $("#listView").hidden = !list;
+  $("#mapView").hidden = v !== "maps";
+  if (v === "maps") { renderMap(); return; }
+  if (list) renderList(); else render();
+}
 function setScope(s) {
   state.scope = s;
-  $("#scopeMine").classList.toggle("is-active", s === "mine");
-  $("#scopeAll").classList.toggle("is-active", s === "all");
-  $("#scopeMaps").classList.toggle("is-active", s === "maps");
-  const maps = s === "maps";
-  $("#calendar").hidden = maps;
-  $("#mapView").hidden = !maps;
-  $("#dayBar").hidden = maps;
-  $("#mapSelector").hidden = !maps;
-  $("#btnNow").style.display = maps ? "none" : "";
-  if (maps) renderMap(); else render();
+  for (const [id, val] of [["navMine", "mine"], ["navAll", "all"], ["navMaps", "maps"], ["navFriends", "friends"]]) { const el = $("#" + id); if (el) el.classList.toggle("is-active", val === s); }
+  $("#viewTitle").textContent = ({ mine: "My Schedule", all: "Everything", maps: "Maps", friends: "Friends" })[s] || "";
+  const sched = isSchedule(s);
+  $("#viewModeToggle").hidden = !sched;
+  $("#searchRow").hidden = !sched;
+  $("#btnFilter").hidden = !sched;
+  $("#dayBar").hidden = !sched || s === "friends";
+  $("#mapSelector").hidden = s !== "maps";
+  $("#friendsBar").hidden = s !== "friends";
+  $("#btnNow").style.display = sched ? "" : "none";
+  renderActive();
 }
 
 /* ---------- map view (wayfinding, option 1: no hotspots) ---------- */
@@ -771,11 +1029,114 @@ function buildCustomRange() {
   $("#customRange").hidden = $("#changesRange").value !== "custom";
 }
 
+/* ---------- friends (QR swap, no server) ---------- */
+function encodePicks(ids) { return FRIEND_PREFIX + [...ids].join(","); }
+function decodePicks(text) {
+  if (typeof text !== "string" || text.indexOf(FRIEND_PREFIX) !== 0) return null;
+  const body = text.slice(FRIEND_PREFIX.length).trim();
+  return body ? body.split(",").map(x => x.trim()).filter(Boolean) : [];
+}
+function assignFriendColor() {
+  const used = new Set(state.friends.map(f => f.color));
+  const free = FRIEND_PALETTE.filter(c => !used.has(c));
+  return free.length ? free[Math.floor(Math.random() * free.length)] : FRIEND_GRAY;
+}
+function addFriend(label, picks) {
+  const f = { id: "f" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), label: label || "Friend", color: assignFriendColor(), picks: picks || [], hidden: false };
+  state.friends.push(f); saveFriends(); return f;
+}
+function removeFriend(id) { state.friends = state.friends.filter(f => f.id !== id); saveFriends(); renderFriendList(); if (state.scope === "friends") renderActive(); }
+function renameFriend(id, label) { const f = state.friends.find(x => x.id === id); if (f) { f.label = label; saveFriends(); if (state.scope === "friends") renderActive(); } }
+function recolorFriend(id, color) { const f = state.friends.find(x => x.id === id); if (f) { f.color = color; saveFriends(); renderFriendList(); if (state.scope === "friends") renderActive(); } }
+function toggleFriendHidden(id) { const f = state.friends.find(x => x.id === id); if (f) { f.hidden = !f.hidden; saveFriends(); renderFriendList(); if (state.scope === "friends") renderActive(); } }
+function cycleFriendColor(id) { const f = state.friends.find(x => x.id === id); if (!f) return; const i = FRIEND_PALETTE.indexOf(f.color); recolorFriend(id, FRIEND_PALETTE[(i + 1) % FRIEND_PALETTE.length]); }
+
+function renderMyQr() {
+  const el = $("#myQr"); if (!el) return; el.innerHTML = "";
+  if (!state.picks.size) { el.innerHTML = '<div class="muted small">Star some events first — your code shares your picks.</div>'; return; }
+  try { const qr = qrcode(0, "M"); qr.addData(encodePicks(state.picks)); qr.make(); el.innerHTML = qr.createSvgTag({ cellSize: 5, margin: 2 }); }
+  catch (e) { el.innerHTML = '<div class="muted small">Couldn\u2019t render the code (' + e.message + ').</div>'; }
+}
+async function decodeFromCanvas(canvas) {
+  if (window.BarcodeDetector) {
+    try { const det = new BarcodeDetector({ formats: ["qr_code"] }); const codes = await det.detect(canvas); if (codes && codes.length) return codes[0].rawValue; } catch {}
+  }
+  if (window.jsQR) { const ctx = canvas.getContext("2d"); const img = ctx.getImageData(0, 0, canvas.width, canvas.height); const r = jsQR(img.data, img.width, img.height); if (r) return r.data; }
+  return null;
+}
+function decodeImageFile(file) {
+  return new Promise(res => {
+    const url = URL.createObjectURL(file), im = new Image();
+    im.onload = async () => {
+      const max = 1200, scale = Math.min(1, max / Math.max(im.width, im.height));
+      const c = document.createElement("canvas"); c.width = Math.round(im.width * scale); c.height = Math.round(im.height * scale);
+      c.getContext("2d").drawImage(im, 0, 0, c.width, c.height); URL.revokeObjectURL(url);
+      res(await decodeFromCanvas(c));
+    };
+    im.onerror = () => { URL.revokeObjectURL(url); res(null); };
+    im.src = url;
+  });
+}
+let camStream = null, camRAF = 0;
+async function startCamera() {
+  const video = $("#scanVideo"); $("#scanArea").hidden = false; $("#scanMsg").textContent = "Point the camera at a friend\u2019s code…";
+  try { camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } }); }
+  catch { $("#scanMsg").textContent = "Couldn\u2019t open the camera — try Load QR from image instead."; $("#scanArea").hidden = true; return; }
+  video.srcObject = camStream; try { await video.play(); } catch {}
+  const c = document.createElement("canvas");
+  const tick = async () => {
+    if (!camStream) return;
+    if (video.videoWidth) { c.width = video.videoWidth; c.height = video.videoHeight; c.getContext("2d").drawImage(video, 0, 0); const data = await decodeFromCanvas(c); if (data) { onQrDecoded(data); return; } }
+    camRAF = requestAnimationFrame(tick);
+  };
+  camRAF = requestAnimationFrame(tick);
+}
+function stopCamera() {
+  if (camRAF) cancelAnimationFrame(camRAF); camRAF = 0;
+  if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
+  const a = $("#scanArea"); if (a) a.hidden = true;
+}
+function onQrDecoded(text) {
+  stopCamera();
+  const picks = decodePicks(text);
+  if (!picks) { $("#scanMsg").textContent = "That doesn\u2019t look like a MAGSched code."; return; }
+  state.pendingPicks = picks;
+  $("#scanMsg").textContent = `Found ${picks.length} event${picks.length === 1 ? "" : "s"}. Name this friend to add them.`;
+  $("#addForm").hidden = false; const fn = $("#friendName"); fn.value = ""; setTimeout(() => fn.focus(), 30);
+}
+function saveFriendFromForm() {
+  if (!state.pendingPicks) return;
+  const f = addFriend($("#friendName").value.trim() || "Friend", state.pendingPicks);
+  state.pendingPicks = null; $("#addForm").hidden = true; $("#scanMsg").textContent = "";
+  renderFriendList(); if (state.scope === "friends") renderActive();
+  toast(`Added ${f.label}.`);
+}
+function renderFriendList() {
+  const el = $("#friendRows"); if (!el) return; el.innerHTML = "";
+  if (!state.friends.length) { el.innerHTML = '<div class="muted small">No friends yet. Use "Add friend" to scan or load a code.</div>'; return; }
+  for (const f of state.friends) {
+    const row = ce("div", "friend-row");
+    const sw = ce("button", "friend-sw"); sw.style.background = f.color; sw.title = "Change color";
+    sw.addEventListener("click", () => cycleFriendColor(f.id));
+    const name = ce("input", "friend-name"); name.value = f.label;
+    name.addEventListener("change", () => renameFriend(f.id, name.value.trim() || "Friend"));
+    const cnt = ce("div", "friend-cnt muted small"); cnt.textContent = (f.picks ? f.picks.length : 0) + " picks";
+    const vis = ce("button", "friend-vis"); vis.textContent = f.hidden ? "Show" : "Hide";
+    vis.addEventListener("click", () => toggleFriendHidden(f.id));
+    const del = ce("button", "friend-del"); del.textContent = "Remove";
+    del.addEventListener("click", () => { if (del.dataset.c) removeFriend(f.id); else { del.dataset.c = "1"; del.textContent = "Confirm"; } });
+    row.append(sw, name, cnt, vis, del);
+    el.appendChild(row);
+  }
+}
+
 /* ---------- init ---------- */
 async function init() {
   calEl = $("#calendar");
   loadLocal(); applyTheme(); wire(); setupMapGestures();
   $("#minWidth").value = state.settings.minWidth;
+  $("#vmColumn").classList.toggle("is-active", viewMode() === "column");
+  $("#vmList").classList.toggle("is-active", viewMode() === "list");
   const embed = (typeof window !== "undefined") ? window.MAGSCHED_EMBED : null;
   try { state.snapshots = await snapAll(); } catch (e) { console.warn("idb", e); }
   if (!state.snapshots.length && embed) state.snapshots = Array.isArray(embed.snapshots) ? embed.snapshots.slice() : [embed];
@@ -783,14 +1144,17 @@ async function init() {
     adopt(state.snapshots[state.snapshots.length - 1]); buildFilterUI(); updateBadges();
     setStatus(embed ? "Preview — sample data, not the live schedule." : `Stored schedule · last pull ${fmtStamp(state.snapshots[state.snapshots.length - 1].ts)}`);
   }
-  render();
+  setScope(state.scope);   // sets header chrome + renders the active view
   // scroll near "now" or first event on first paint
-  requestAnimationFrame(() => { if (state.sessions.length) scrollToMs(Math.max(state.epoch, Math.min(Date.now(), state.horizon))); });
+  requestAnimationFrame(() => { if (state.sessions.length && viewMode() === "column") scrollToMs(Math.max(state.epoch, Math.min(Date.now(), state.horizon))); });
   if (!embed && navigator.storage && navigator.storage.persist) { try { await navigator.storage.persist(); } catch {} }
   if (!embed) refresh(false);
   if (!embed && "serviceWorker" in navigator) { try { await navigator.serviceWorker.register("sw.js"); } catch (e) { console.warn("sw", e); } }
 }
 if (typeof document !== "undefined" && document.getElementById) init();
 if (typeof module !== "undefined" && module.exports) module.exports = { packClusters, packOne, parseFormat, descWithoutFormat, diffSnaps, snapMap,
-  adopt, render, buildFilterUI, openDetail, setScope, renderChanges, buildCustomRange, visibleSessions, state,
+  adopt, render, renderActive, renderList, setViewMode, isSchedule, buildFilterUI, renderFilterResults, renderFilterActive,
+  openDetail, setScope, renderChanges, buildCustomRange, visibleSessions, passesFilter, state,
+  snapsEqual, compactKeep,
+  encodePicks, decodePicks, addFriend, assignFriendColor, friendsVisibleSessions, friendsOf, renderFriendList,
   _injectSnaps: a => { state.snapshots = a; } };
