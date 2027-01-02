@@ -21,11 +21,13 @@ const state = {
   lastChecked: 0,         // most recent successful refresh (even when nothing changed)
   scope: "mine",          // 'mine' | 'all' | 'maps'
   filter: { tracks: { inc: new Set(), exc: new Set() }, locations: { inc: new Set(), exc: new Set() }, text: "" },
+  listCollapsed: new Set(),
   epoch: 0, horizon: 0,
 };
 
 const DEFAULTS = { theme: "system", minWidth: 150, pxPerMin: 1.3,
-  changesDesc: false, changesMineOnly: false };
+  changesDesc: false, changesMineOnly: false, viewMode: "column" };
+const NONE_TRACK = "__notype__", NONE_LOC = "__noroom__";
 
 /* ---------- persistence: picks + settings ---------- */
 function loadLocal() {
@@ -147,16 +149,19 @@ function descWithoutFormat(desc) {
 }
 
 /* ---------- filtering ---------- */
-function matchCat(ids, g) {
+function matchCat(ids, g, noneKey) {
   ids = ids || [];
-  if (g.inc.size && !ids.some(x => g.inc.has(x))) return false;   // include: must match one
-  if (g.exc.size && ids.some(x => g.exc.has(x))) return false;    // exclude: must match none
+  const none = ids.length === 0;
+  // include: event must have a matching tag, or (when untagged) the "none" pseudo-tag
+  if (g.inc.size && !(ids.some(x => g.inc.has(x)) || (none && g.inc.has(noneKey)))) return false;
+  // exclude: drop if it matches an excluded tag, or is untagged and "none" is excluded
+  if (g.exc.size && (ids.some(x => g.exc.has(x)) || (none && g.exc.has(noneKey)))) return false;
   return true;
 }
 function passesFilter(s) {
   const f = state.filter;
-  if (!matchCat(s.tracks, f.tracks)) return false;
-  if (!matchCat(s.locations, f.locations)) return false;
+  if (!matchCat(s.tracks, f.tracks, NONE_TRACK)) return false;
+  if (!matchCat(s.locations, f.locations, NONE_LOC)) return false;
   if (f.text) {
     const q = f.text.toLowerCase();
     if (!(s.name || "").toLowerCase().includes(q) && !(s.description || "").toLowerCase().includes(q)) return false;
@@ -197,8 +202,8 @@ function packOne(events) {
 
 /* ---------- rendering ---------- */
 let calEl;
-function render() {
-  if (state.scope === "maps") return;
+function render() {   // draws the calendar (column) view only
+  if (!(isSchedule(state.scope) && viewMode() === "column")) return;
   const list = visibleSessions();
   const empty = $("#emptyState");
   if (!state.sessions.length) {
@@ -356,7 +361,7 @@ function buildDayBar(days) {
   const bar = $("#dayBar"); bar.innerHTML = "";
   for (const d of days) {
     const b = ce("button", "day-btn"); b.textContent = fmtDay(d.firstStart); b.dataset.key = d.key;
-    b.addEventListener("click", () => scrollToMs(d.firstStart));
+    b.addEventListener("click", () => scrollToDay(d.firstStart));
     bar.appendChild(b);
   }
 }
@@ -546,7 +551,7 @@ function changesSinceLastCount() {
 /* ---------- picks ---------- */
 function togglePick(id) {
   if (state.picks.has(id)) state.picks.delete(id); else state.picks.add(id);
-  savePicks(); render();
+  savePicks(); renderActive();
 }
 
 /* ---------- overlays ---------- */
@@ -556,41 +561,127 @@ function showOverlay(sel) {
   if (sel === "#detail") $("#scrim").hidden = false;
 }
 function closeOverlay() {
-  for (const s of ["#filterPanel", "#changesPanel", "#settingsPanel", "#detail"]) {
-    const el = $(s); el.hidden = true; el.setAttribute("aria-hidden", "true");
+  for (const s of ["#filterPanel", "#changesPanel", "#settingsPanel", "#detail", "#friendsPanel", "#drawer"]) {
+    const el = $(s); if (el) { el.hidden = true; el.setAttribute("aria-hidden", "true"); }
   }
   $("#scrim").hidden = true;
 }
 
-/* ---------- filter UI ---------- */
-function buildFilterUI() {
-  const tracks = usedEntities("tracks", state.trkById);
-  const locs = usedEntities("locations", state.locById);
-  const tc = $("#filterTracks"); tc.innerHTML = "";
-  for (const [id, name] of tracks) tc.appendChild(chip(id, name, state.filter.tracks));
-  const lc = $("#filterLocations"); lc.innerHTML = "";
-  for (const [id, name] of locs) lc.appendChild(chip(id, name, state.filter.locations));
-  $("#filterText").value = state.filter.text;
-}
+/* ---------- filter UI (typeahead: type → include/exclude, with active summary) ---------- */
+let filterCandidates = [];
 function usedEntities(field, nameMap) {
   const seen = new Set();
   for (const s of state.sessions) for (const id of (s[field] || [])) seen.add(id);
   return [...seen].map(id => [id, nameMap[id] || id]).sort((a, b) => a[1].localeCompare(b[1]));
 }
-function chipState(g, id) { return g.inc.has(id) ? "inc" : g.exc.has(id) ? "exc" : "off"; }
-function chip(id, name, group) {
-  const c = ce("button", "chip"); c.textContent = name;
-  const paint = () => { const st = chipState(group, id); c.classList.remove("inc", "exc"); if (st !== "off") c.classList.add(st); };
-  paint();
-  c.addEventListener("click", () => {
-    if (group.inc.has(id)) { group.inc.delete(id); group.exc.add(id); }   // include -> exclude
-    else if (group.exc.has(id)) group.exc.delete(id);                     // exclude -> off
-    else group.inc.add(id);                                              // off -> include
-    paint(); updateFilterDot(); render();
-  });
-  return c;
+function buildFilterUI() {   // recompute candidate index, then paint active + results
+  filterCandidates = [];
+  filterCandidates.push({ id: NONE_TRACK, name: "No type", group: "track" });
+  for (const [id, name] of usedEntities("tracks", state.trkById)) filterCandidates.push({ id, name, group: "track" });
+  filterCandidates.push({ id: NONE_LOC, name: "No room", group: "loc" });
+  for (const [id, name] of usedEntities("locations", state.locById)) filterCandidates.push({ id, name, group: "loc" });
+  renderFilterActive();
+  const si = $("#filterSearch"); renderFilterResults(si ? si.value : "");
+}
+function groupOf(g) { return g === "track" ? state.filter.tracks : state.filter.locations; }
+function candState(c) { const g = groupOf(c.group); return g.inc.has(c.id) ? "inc" : g.exc.has(c.id) ? "exc" : "off"; }
+function cycleCand(c) {
+  const g = groupOf(c.group);
+  if (g.inc.has(c.id)) { g.inc.delete(c.id); g.exc.add(c.id); }
+  else if (g.exc.has(c.id)) g.exc.delete(c.id);
+  else g.inc.add(c.id);
+  renderFilterActive(); const si = $("#filterSearch"); renderFilterResults(si ? si.value : "");
+  updateFilterDot(); if (isSchedule(state.scope)) renderActive();
+}
+function renderFilterActive() {
+  const el = $("#filterActive"); if (!el) return; el.innerHTML = "";
+  const active = filterCandidates.filter(c => candState(c) !== "off");
+  if (!active.length) { el.innerHTML = '<div class="muted small">No filters active.</div>'; return; }
+  for (const c of active) {
+    const st = candState(c);
+    const chip = ce("button", "chip " + st); chip.textContent = c.name;
+    chip.title = (c.group === "track" ? "Type" : "Room") + " — tap to cycle";
+    chip.addEventListener("click", () => cycleCand(c));
+    el.appendChild(chip);
+  }
+}
+function renderFilterResults(q) {
+  const el = $("#filterResults"); if (!el) return; el.innerHTML = "";
+  q = (q || "").toLowerCase().trim();
+  let list = q ? filterCandidates.filter(c => c.name.toLowerCase().includes(q)) : filterCandidates;
+  list = list.slice(0, 80);
+  if (!list.length) { el.innerHTML = '<div class="muted small">No matches.</div>'; return; }
+  let lastGroup = null;
+  for (const c of list) {
+    if (c.group !== lastGroup) { const h = ce("div", "filter-group-h"); h.textContent = c.group === "track" ? "Event type" : "Room"; el.appendChild(h); lastGroup = c.group; }
+    const st = candState(c);
+    const row = ce("button", "filter-opt" + (st !== "off" ? " " + st : ""));
+    const nm = ce("span", "fo-name"); nm.textContent = c.name;
+    const mk = ce("span", "fo-mark"); mk.textContent = st === "inc" ? "✓" : st === "exc" ? "✕" : "";
+    row.append(nm, mk);
+    row.addEventListener("click", () => cycleCand(c));
+    el.appendChild(row);
+  }
 }
 function updateFilterDot() { $("#filterDot").hidden = !filterActive(); }
+
+/* ---------- list view ---------- */
+function scrollToDay(ms) {
+  if (isSchedule(state.scope) && viewMode() === "list") scrollListToDay(dateKey(ms));
+  else scrollToMs(ms);
+}
+function scrollListToDay(key) {
+  const el = $("#listView").querySelector(`.lday[data-day="${key}"]`);
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function renderList() {
+  const host = $("#listView"); host.innerHTML = "";
+  const empty = $("#emptyState");
+  if (!state.sessions.length) {
+    empty.hidden = false;
+    empty.innerHTML = navigator.onLine ? `<div>Loading the schedule…</div>` : `<div>No schedule stored yet.<br>Connect once to load it, then it works offline.</div>`;
+    return;
+  }
+  empty.hidden = true;
+  const days = dayList(); buildDayBar(days); markCurrentDay();
+  const list = visibleSessions().slice().sort((a, b) => a._s - b._s || a._e - b._e);
+  if (!list.length) { host.innerHTML = '<div class="list-empty">No events match.</div>'; return; }
+  const groups = new Map();
+  for (const s of list) { const k = dateKey(s._s); if (!groups.has(k)) groups.set(k, { key: k, items: [] }); groups.get(k).items.push(s); }
+  const now = Date.now(), nowKey = dateKey(now);
+  const frag = document.createDocumentFragment();
+  for (const g of groups.values()) {
+    const sec = ce("div", "lday"); sec.dataset.day = g.key;
+    const collapsed = state.listCollapsed.has(g.key);
+    const head = ce("button", "lday-head" + (collapsed ? " collapsed" : ""));
+    head.innerHTML = `<span class="lday-title">${fmtDay(g.items[0]._s)}</span><span class="lday-meta">${g.items.length} · ${collapsed ? "▸" : "▾"}</span>`;
+    head.addEventListener("click", () => { if (state.listCollapsed.has(g.key)) state.listCollapsed.delete(g.key); else state.listCollapsed.add(g.key); renderList(); });
+    sec.appendChild(head);
+    if (!collapsed) {
+      const body = ce("div", "lday-body");
+      let nowIn = false;
+      for (const s of g.items) {
+        if (!nowIn && g.key === nowKey && s._s > now) { const nd = ce("div", "lnow"); nd.textContent = "now"; body.appendChild(nd); nowIn = true; }
+        body.appendChild(listRow(s));
+      }
+      sec.appendChild(body);
+    }
+    frag.appendChild(sec);
+  }
+  host.appendChild(frag);
+}
+function listRow(s) {
+  const row = ce("div", "lrow" + (state.picks.has(s.id) ? " mine" : ""));
+  const t = ce("div", "lrow-t"); t.innerHTML = `<div>${fmtTime(s._s)}</div><div class="muted">${fmtTime(s._e)}</div>`;
+  const main = ce("div", "lrow-main");
+  const nm = ce("div", "lrow-nm"); nm.textContent = s.name; main.appendChild(nm);
+  const meta = ce("div", "lrow-meta"); meta.textContent = [roomName(s), trackNames(s).join(", ")].filter(Boolean).join(" · "); main.appendChild(meta);
+  const star = ce("button", "lrow-star"); star.textContent = state.picks.has(s.id) ? "★" : "☆"; star.setAttribute("aria-label", "Toggle star");
+  star.addEventListener("click", ev => { ev.stopPropagation(); togglePick(s.id); });
+  row.append(t, main, star);
+  row.addEventListener("click", () => openDetail(s));
+  return row;
+}
 
 /* ---------- settings UI ---------- */
 function syncSettingsUI() {
@@ -705,22 +796,33 @@ function updateBadges() {
 
 /* ---------- wiring ---------- */
 function wire() {
-  $("#scopeMine").addEventListener("click", () => setScope("mine"));
-  $("#scopeAll").addEventListener("click", () => setScope("all"));
-  $("#scopeMaps").addEventListener("click", () => setScope("maps"));
-  $("#btnNow").addEventListener("click", () => scrollToMs(Date.now()));
-  $("#zoomRange").addEventListener("input", e => { state.settings.pxPerMin = clamp(+e.target.value || DEFAULTS.pxPerMin, 0.6, 3.5); saveSettings(); if (state.scope !== "maps") render(); });
+  // nav drawer
+  $("#btnMenu").addEventListener("click", openDrawer);
+  $("#navMine").addEventListener("click", () => navTo("mine"));
+  $("#navAll").addEventListener("click", () => navTo("all"));
+  $("#navMaps").addEventListener("click", () => navTo("maps"));
+  $("#navChangelog").addEventListener("click", () => navTo("changelog"));
+  $("#navSettings").addEventListener("click", () => navTo("settings"));
+  const navFr = $("#navFriends"); if (navFr) navFr.addEventListener("click", () => navTo("friends"));
 
+  // view mode + day nav + search
+  $("#vmColumn").addEventListener("click", () => setViewMode("column"));
+  $("#vmList").addEventListener("click", () => setViewMode("list"));
+  $("#btnNow").addEventListener("click", () => scrollToDay(Date.now()));
+  $("#zoomRange").addEventListener("input", e => { state.settings.pxPerMin = clamp(+e.target.value || DEFAULTS.pxPerMin, 0.6, 3.5); saveSettings(); if (isSchedule(state.scope)) renderActive(); });
+  $("#globalSearch").addEventListener("input", e => { state.filter.text = e.target.value.trim(); updateFilterDot(); if (isSchedule(state.scope)) renderActive(); });
+
+  // filter (typeahead)
   $("#btnFilter").addEventListener("click", () => { buildFilterUI(); showOverlay("#filterPanel"); });
   $("#filterClose").addEventListener("click", closeOverlay);
+  $("#filterSearch").addEventListener("input", e => renderFilterResults(e.target.value));
   $("#filterClear").addEventListener("click", () => {
     const f = state.filter;
-    f.tracks.inc.clear(); f.tracks.exc.clear(); f.locations.inc.clear(); f.locations.exc.clear(); f.text = "";
-    buildFilterUI(); updateFilterDot(); render();
+    f.tracks.inc.clear(); f.tracks.exc.clear(); f.locations.inc.clear(); f.locations.exc.clear();
+    renderFilterActive(); renderFilterResults($("#filterSearch").value); updateFilterDot(); if (isSchedule(state.scope)) renderActive();
   });
-  $("#filterText").addEventListener("input", e => { state.filter.text = e.target.value.trim(); updateFilterDot(); render(); });
 
-  $("#btnChanges").addEventListener("click", () => { buildCustomRange(); renderChanges(); renderManagePulls(); showOverlay("#changesPanel"); });
+  // change log
   $("#changesClose").addEventListener("click", closeOverlay);
   $("#btnCompact").addEventListener("click", compactSnaps);
   $("#changesRange").addEventListener("change", () => { $("#customRange").hidden = $("#changesRange").value !== "custom"; renderChanges(); });
@@ -729,37 +831,64 @@ function wire() {
   $("#changesDesc").addEventListener("change", e => { state.settings.changesDesc = e.target.checked; saveSettings(); renderChanges(); });
   $("#changesMineOnly").addEventListener("change", e => { state.settings.changesMineOnly = e.target.checked; saveSettings(); renderChanges(); });
 
-  $("#btnSettings").addEventListener("click", () => { syncSettingsUI(); showOverlay("#settingsPanel"); });
+  // settings
   $("#settingsClose").addEventListener("click", closeOverlay);
   $$("#themeSeg button").forEach(b => b.addEventListener("click", () => { state.settings.theme = b.dataset.theme; saveSettings(); applyTheme(); syncSettingsUI(); }));
-  $("#minWidth").addEventListener("change", e => { state.settings.minWidth = clamp(+e.target.value || DEFAULTS.minWidth, 60, 480); saveSettings(); render(); });
+  $("#minWidth").addEventListener("change", e => { state.settings.minWidth = clamp(+e.target.value || DEFAULTS.minWidth, 60, 480); saveSettings(); if (isSchedule(state.scope)) renderActive(); });
   $("#btnRefresh").addEventListener("click", () => refresh(true));
   $("#btnExportFull").addEventListener("click", exportFull);
   $("#btnExportPicks").addEventListener("click", exportPicks);
   $("#btnImport").addEventListener("click", () => $("#importFile").click());
   $("#importFile").addEventListener("change", e => { if (e.target.files[0]) importFile(e.target.files[0]); e.target.value = ""; });
 
+  // overlays
   $("#detailClose").addEventListener("click", closeOverlay);
   $("#scrim").addEventListener("click", closeOverlay);
   window.addEventListener("keydown", e => { if (e.key === "Escape") closeOverlay(); });
 
-  let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(render, 150); });
+  let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(renderActive, 150); });
   window.addEventListener("online", () => { setStatus("Back online."); refresh(false); });
   window.addEventListener("offline", () => setStatus("Offline — showing stored schedule."));
   matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", applyTheme);
 }
+function openDrawer() { $("#drawer").hidden = false; $("#scrim").hidden = false; }
+function navTo(v) {
+  $("#drawer").hidden = true;
+  if (v === "changelog") { buildCustomRange(); renderChanges(); renderManagePulls(); showOverlay("#changesPanel"); return; }
+  if (v === "settings") { syncSettingsUI(); showOverlay("#settingsPanel"); return; }
+  setScope(v); $("#scrim").hidden = true;
+}
+const SCHED = new Set(["mine", "all", "friends"]);
+function isSchedule(v) { return SCHED.has(v); }
+function viewMode() { return state.settings.viewMode === "list" ? "list" : "column"; }
+function setViewMode(mode) {
+  state.settings.viewMode = mode === "list" ? "list" : "column"; saveSettings();
+  $("#vmColumn").classList.toggle("is-active", viewMode() === "column");
+  $("#vmList").classList.toggle("is-active", viewMode() === "list");
+  renderActive();
+}
+function renderActive() {
+  const v = state.scope, sched = isSchedule(v), list = sched && viewMode() === "list";
+  $("#calendar").hidden = !(sched && viewMode() === "column");
+  $("#listView").hidden = !list;
+  $("#mapView").hidden = v !== "maps";
+  if (v === "maps") { renderMap(); return; }
+  if (typeof renderFriends === "function" && v === "friends" && !list) { renderFriends(); return; }
+  if (list) renderList(); else render();
+}
 function setScope(s) {
   state.scope = s;
-  $("#scopeMine").classList.toggle("is-active", s === "mine");
-  $("#scopeAll").classList.toggle("is-active", s === "all");
-  $("#scopeMaps").classList.toggle("is-active", s === "maps");
-  const maps = s === "maps";
-  $("#calendar").hidden = maps;
-  $("#mapView").hidden = !maps;
-  $("#dayBar").hidden = maps;
-  $("#mapSelector").hidden = !maps;
-  $("#btnNow").style.display = maps ? "none" : "";
-  if (maps) renderMap(); else render();
+  for (const [id, val] of [["navMine", "mine"], ["navAll", "all"], ["navMaps", "maps"], ["navFriends", "friends"]]) { const el = $("#" + id); if (el) el.classList.toggle("is-active", val === s); }
+  $("#viewTitle").textContent = ({ mine: "My Schedule", all: "Everything", maps: "Maps", friends: "Friends" })[s] || "";
+  const sched = isSchedule(s);
+  $("#viewModeToggle").hidden = !sched;
+  $("#searchRow").hidden = !sched;
+  $("#btnFilter").hidden = !sched;
+  $("#dayBar").hidden = !sched;
+  $("#mapSelector").hidden = s !== "maps";
+  $("#btnNow").style.display = sched ? "" : "none";
+  if (typeof onScopeChange === "function") onScopeChange(s);
+  renderActive();
 }
 
 /* ---------- map view (wayfinding, option 1: no hotspots) ---------- */
@@ -860,6 +989,8 @@ async function init() {
   calEl = $("#calendar");
   loadLocal(); applyTheme(); wire(); setupMapGestures();
   $("#minWidth").value = state.settings.minWidth;
+  $("#vmColumn").classList.toggle("is-active", viewMode() === "column");
+  $("#vmList").classList.toggle("is-active", viewMode() === "list");
   const embed = (typeof window !== "undefined") ? window.MAGSCHED_EMBED : null;
   try { state.snapshots = await snapAll(); } catch (e) { console.warn("idb", e); }
   if (!state.snapshots.length && embed) state.snapshots = Array.isArray(embed.snapshots) ? embed.snapshots.slice() : [embed];
@@ -867,15 +998,16 @@ async function init() {
     adopt(state.snapshots[state.snapshots.length - 1]); buildFilterUI(); updateBadges();
     setStatus(embed ? "Preview — sample data, not the live schedule." : `Stored schedule · last pull ${fmtStamp(state.snapshots[state.snapshots.length - 1].ts)}`);
   }
-  render();
+  setScope(state.scope);   // sets header chrome + renders the active view
   // scroll near "now" or first event on first paint
-  requestAnimationFrame(() => { if (state.sessions.length) scrollToMs(Math.max(state.epoch, Math.min(Date.now(), state.horizon))); });
+  requestAnimationFrame(() => { if (state.sessions.length && viewMode() === "column") scrollToMs(Math.max(state.epoch, Math.min(Date.now(), state.horizon))); });
   if (!embed && navigator.storage && navigator.storage.persist) { try { await navigator.storage.persist(); } catch {} }
   if (!embed) refresh(false);
   if (!embed && "serviceWorker" in navigator) { try { await navigator.serviceWorker.register("sw.js"); } catch (e) { console.warn("sw", e); } }
 }
 if (typeof document !== "undefined" && document.getElementById) init();
 if (typeof module !== "undefined" && module.exports) module.exports = { packClusters, packOne, parseFormat, descWithoutFormat, diffSnaps, snapMap,
-  adopt, render, buildFilterUI, openDetail, setScope, renderChanges, buildCustomRange, visibleSessions, state,
+  adopt, render, renderActive, renderList, setViewMode, isSchedule, buildFilterUI, renderFilterResults, renderFilterActive,
+  openDetail, setScope, renderChanges, buildCustomRange, visibleSessions, passesFilter, state,
   snapsEqual, compactKeep,
   _injectSnaps: a => { state.snapshots = a; } };
