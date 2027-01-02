@@ -190,3 +190,15 @@ code{background:var(--panel2); padding:1px 5px; border-radius:5px; font-size:12p
 .toast{position:fixed; left:50%; bottom:calc(20px + env(safe-area-inset-bottom)); transform:translateX(-50%);
   background:var(--panel2); color:var(--text); border:1px solid var(--line); z-index:80;
   padding:10px 16px; border-radius:10px; font-size:14px; box-shadow:0 6px 20px var(--shadow); max-width:90vw}
+
+/* Manage stored pulls (Change Log) */
+.manage{margin-top:8px; border-top:1px solid var(--line); padding-top:10px}
+.manage summary{font-size:13px; color:var(--accent2); font-weight:600; cursor:pointer}
+.manage-list{display:flex; flex-direction:column; gap:6px; margin:10px 0}
+.manage-row{display:flex; align-items:center; gap:8px; border:1px solid var(--line);
+  border-radius:9px; padding:8px 10px; background:var(--panel2)}
+.mp-info{flex:1; min-width:0}
+.mp-del{border:1px solid var(--line); background:transparent; color:var(--accent);
+  border-radius:8px; padding:6px 10px; font-size:13px; font-weight:600}
+.mp-del:disabled{opacity:.4}
+.mp-warn{flex:1}

@@ -6,6 +6,7 @@ const TZ = "America/New_York";
 const GUTTER = 54;
 const LS_PICKS = "magsched.picks";
 const LS_SET = "magsched.settings";
+const LS_CHECKED = "magsched.lastChecked";   // last refresh time (even when no changes stored)
 
 /* ---------- tiny helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -17,6 +18,7 @@ const state = {
   sessions: [], locById: {}, trkById: {}, maps: [], mapId: null,
   picks: new Set(), settings: {},
   snapshots: [],          // [{ts, sessions, locations, tracks, maps}] oldest->newest
+  lastChecked: 0,         // most recent successful refresh (even when nothing changed)
   scope: "mine",          // 'mine' | 'all' | 'maps'
   filter: { tracks: { inc: new Set(), exc: new Set() }, locations: { inc: new Set(), exc: new Set() }, text: "" },
   epoch: 0, horizon: 0,
@@ -30,7 +32,9 @@ function loadLocal() {
   try { state.picks = new Set(JSON.parse(localStorage.getItem(LS_PICKS) || "[]")); } catch { state.picks = new Set(); }
   let s = {}; try { s = JSON.parse(localStorage.getItem(LS_SET) || "{}"); } catch {}
   state.settings = Object.assign({}, DEFAULTS, s);
+  state.lastChecked = +localStorage.getItem(LS_CHECKED) || 0;
 }
+function saveChecked(ts) { state.lastChecked = ts; try { localStorage.setItem(LS_CHECKED, String(ts)); } catch {} }
 function savePicks() { try { localStorage.setItem(LS_PICKS, JSON.stringify([...state.picks])); } catch {} }
 function saveSettings() { try { localStorage.setItem(LS_SET, JSON.stringify(state.settings)); } catch {} }
 
@@ -69,6 +73,19 @@ async function snapClear() {
     tx.objectStore("snapshots").clear();
     tx.oncomplete = res; tx.onerror = () => rej(tx.error);
   });
+}
+async function snapDelete(ts) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction("snapshots", "readwrite");
+    tx.objectStore("snapshots").delete(ts);
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  });
+}
+// Two snapshots are equal when no session was added, removed, or changed (description included).
+function snapsEqual(a, b) {
+  const d = diffSnaps(a, b, true);
+  return !d.added.length && !d.removed.length && !d.changed.length;
 }
 
 /* ---------- time (Eastern) ---------- */
@@ -464,6 +481,61 @@ function renderChanges() {
     list.appendChild(card);
   }
 }
+/* ---------- manage stored pulls (delete / compact) ---------- */
+function renderManagePulls() {
+  const el = $("#managePulls"); if (!el) return; el.innerHTML = "";
+  const snaps = state.snapshots;
+  if (!snaps.length) { el.innerHTML = '<div class="muted small">No pulls stored.</div>'; return; }
+  snaps.forEach((s, i) => {
+    const prev = snaps[i - 1];
+    let cnt = null;
+    if (prev) { const d = diffSnaps(prev, s, true); cnt = d.added.length + d.removed.length + d.changed.length; }
+    const newest = i === snaps.length - 1;
+    const row = ce("div", "manage-row");
+    const info = ce("div", "mp-info");
+    info.innerHTML = `<div>${fmtStamp(s.ts)}${newest ? " · current" : ""}</div><div class="muted small">${cnt == null ? "baseline" : cnt + " change" + (cnt === 1 ? "" : "s") + " vs previous"}</div>`;
+    row.appendChild(info);
+    const del = ce("button", "mp-del"); del.textContent = "Delete"; del.disabled = snaps.length <= 1;
+    del.addEventListener("click", () => {
+      row.innerHTML = "";
+      const warn = ce("div", "muted small mp-warn");
+      warn.textContent = newest ? "Delete current pull? Calendar reverts to the previous pull." : "Delete this pull?";
+      const yes = ce("button", "mp-del"); yes.textContent = "Delete";
+      const no = ce("button", "text-btn"); no.textContent = "Cancel";
+      yes.addEventListener("click", () => deleteSnapshot(s.ts));
+      no.addEventListener("click", renderManagePulls);
+      row.append(warn, yes, no);
+    });
+    row.appendChild(del);
+    el.appendChild(row);
+  });
+}
+async function deleteSnapshot(ts) {
+  try { await snapDelete(ts); } catch {}
+  state.snapshots = state.snapshots.filter(s => s.ts !== ts);
+  if (state.snapshots.length) adopt(state.snapshots[state.snapshots.length - 1]);
+  buildFilterUI(); updateBadges();
+  if (state.scope !== "maps") render();
+  buildCustomRange(); renderChanges(); renderManagePulls();
+  toast("Pull deleted.");
+}
+function compactKeep(snaps) {
+  const s = snaps.slice().sort((a, b) => a.ts - b.ts);
+  if (s.length < 2) return s;
+  const keep = [s[0]];
+  for (let i = 1; i < s.length; i++) if (!snapsEqual(keep[keep.length - 1], s[i])) keep.push(s[i]);
+  return keep;
+}
+async function compactSnaps() {
+  if (state.snapshots.length < 2) { toast("Nothing to compact."); return; }
+  const keep = compactKeep(state.snapshots);
+  const removed = state.snapshots.length - keep.length;
+  if (!removed) { toast("No duplicate pulls to merge."); return; }
+  await snapClear(); for (const s of keep) await snapPut(s);
+  state.snapshots = keep;
+  updateBadges(); buildCustomRange(); renderChanges(); renderManagePulls();
+  toast(`Removed ${removed} duplicate pull${removed === 1 ? "" : "s"}.`);
+}
 function fmtStamp(ts) { return new Intl.DateTimeFormat("en-US", { timeZone: TZ, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(ts); }
 function changesSinceLastCount() {
   if (state.snapshots.length < 2) return 0;
@@ -537,7 +609,9 @@ async function updateStorageInfo() {
   try { if (navigator.storage && navigator.storage.estimate) { const e = await navigator.storage.estimate(); quota = ` · using ${(e.usage/1048576).toFixed(1)} MB of ${(e.quota/1048576).toFixed(0)} MB`; } } catch {}
   el.textContent = `Persistent storage: ${persisted}${quota}`;
   const n = state.snapshots.length;
-  $("#snapInfo").textContent = n ? `${n} pull${n===1?"":"s"} stored · last ${fmtStamp(state.snapshots[n-1].ts)}` : "No pulls stored yet.";
+  const lastChange = n ? `last change ${fmtStamp(state.snapshots[n-1].ts)}` : "no changes stored";
+  const checked = state.lastChecked ? ` · last checked ${fmtStamp(state.lastChecked)}` : "";
+  $("#snapInfo").textContent = n ? `${n} version${n===1?"":"s"} stored · ${lastChange}${checked}` : `No pulls stored yet.${checked}`;
 }
 
 /* ---------- theme ---------- */
@@ -599,13 +673,22 @@ async function refresh(manual) {
   if (!navigator.onLine) { refreshing = false; if (manual) toast("You're offline."); return; }
   try {
     const snap = await pullSchedule();
+    const latest = state.snapshots[state.snapshots.length - 1];
+    saveChecked(snap.ts);
+    if (latest && snapsEqual(latest, snap)) {
+      // No differences since the last pull — don't persist a duplicate version.
+      adopt(latest); buildFilterUI(); updateBadges(); render();
+      setStatus(`Checked ${fmtStamp(snap.ts)} · no changes · ${state.sessions.length} events`);
+      if (manual) toast("Refreshed — no changes.");
+      return;
+    }
     await snapPut(snap);
     state.snapshots.push(snap);
     adopt(snap);
     buildFilterUI(); updateBadges(); render();
     const c = changesSinceLastCount();
     setStatus(`Updated ${fmtStamp(snap.ts)} · ${state.sessions.length} events${c ? ` · ${c} change${c===1?"":"s"} since last pull` : ""}`);
-    if (manual) toast(c ? `Refreshed — ${c} change${c===1?"":"s"}.` : "Refreshed — no changes.");
+    if (manual) toast(c ? `Refreshed — ${c} change${c===1?"":"s"}.` : "Refreshed — schedule updated.");
   } catch (e) {
     setStatus("Couldn't reach schedule.magfest.net — showing stored schedule.");
     if (manual) toast("Refresh failed: " + e.message);
@@ -637,8 +720,9 @@ function wire() {
   });
   $("#filterText").addEventListener("input", e => { state.filter.text = e.target.value.trim(); updateFilterDot(); render(); });
 
-  $("#btnChanges").addEventListener("click", () => { buildCustomRange(); renderChanges(); showOverlay("#changesPanel"); });
+  $("#btnChanges").addEventListener("click", () => { buildCustomRange(); renderChanges(); renderManagePulls(); showOverlay("#changesPanel"); });
   $("#changesClose").addEventListener("click", closeOverlay);
+  $("#btnCompact").addEventListener("click", compactSnaps);
   $("#changesRange").addEventListener("change", () => { $("#customRange").hidden = $("#changesRange").value !== "custom"; renderChanges(); });
   $("#changesFrom").addEventListener("change", renderChanges);
   $("#changesTo").addEventListener("change", renderChanges);
@@ -793,4 +877,5 @@ async function init() {
 if (typeof document !== "undefined" && document.getElementById) init();
 if (typeof module !== "undefined" && module.exports) module.exports = { packClusters, packOne, parseFormat, descWithoutFormat, diffSnaps, snapMap,
   adopt, render, buildFilterUI, openDetail, setScope, renderChanges, buildCustomRange, visibleSessions, state,
+  snapsEqual, compactKeep,
   _injectSnaps: a => { state.snapshots = a; } };
