@@ -1,8 +1,9 @@
 /* MAGSched service worker — offline app shell. */
-const CACHE = "magsched-shell-v1";
+const CACHE = "magsched-shell-v2";
 const MEDIA = "magsched-media-v1";
 const SHELL = [
   "./", "index.html", "styles.css", "app.js", "manifest.webmanifest",
+  "vendor/qrcode-generator.js", "vendor/jsqr.js",
   "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png",
   "icons/apple-touch-icon.png", "icons/favicon-64.png",
 ];

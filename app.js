@@ -22,12 +22,20 @@ const state = {
   scope: "mine",          // 'mine' | 'all' | 'maps'
   filter: { tracks: { inc: new Set(), exc: new Set() }, locations: { inc: new Set(), exc: new Set() }, text: "" },
   listCollapsed: new Set(),
+  friends: [],            // [{id,label,color,picks:[ids],hidden}]
+  pendingPicks: null,     // picks decoded from a QR, awaiting a label
   epoch: 0, horizon: 0,
 };
 
 const DEFAULTS = { theme: "system", minWidth: 150, pxPerMin: 1.3,
   changesDesc: false, changesMineOnly: false, viewMode: "column" };
 const NONE_TRACK = "__notype__", NONE_LOC = "__noroom__";
+const LS_FRIENDS = "magsched.friends";
+// 10 distinct friend colors; exhausted -> gray fallback
+const FRIEND_PALETTE = ["#e5484d", "#3b82f6", "#16a34a", "#d97706", "#9333ea",
+  "#0891b2", "#db2777", "#65a30d", "#ea580c", "#4f46e5"];
+const FRIEND_GRAY = "#8a8f9c";
+const FRIEND_PREFIX = "MAGS1:";
 
 /* ---------- persistence: picks + settings ---------- */
 function loadLocal() {
@@ -35,8 +43,11 @@ function loadLocal() {
   let s = {}; try { s = JSON.parse(localStorage.getItem(LS_SET) || "{}"); } catch {}
   state.settings = Object.assign({}, DEFAULTS, s);
   state.lastChecked = +localStorage.getItem(LS_CHECKED) || 0;
+  try { state.friends = JSON.parse(localStorage.getItem(LS_FRIENDS) || "[]"); } catch { state.friends = []; }
+  if (!Array.isArray(state.friends)) state.friends = [];
 }
 function saveChecked(ts) { state.lastChecked = ts; try { localStorage.setItem(LS_CHECKED, String(ts)); } catch {} }
+function saveFriends() { try { localStorage.setItem(LS_FRIENDS, JSON.stringify(state.friends)); } catch {} }
 function savePicks() { try { localStorage.setItem(LS_PICKS, JSON.stringify([...state.picks])); } catch {} }
 function saveSettings() { try { localStorage.setItem(LS_SET, JSON.stringify(state.settings)); } catch {} }
 
@@ -169,10 +180,22 @@ function passesFilter(s) {
   return true;
 }
 function visibleSessions() {
+  if (state.scope === "friends") return friendsVisibleSessions();
   let list = state.sessions.filter(passesFilter);
   if (state.scope === "mine") list = list.filter(s => state.picks.has(s.id));
   return list;
 }
+function friendsVisibleSessions() {
+  const byId = new Map(state.sessions.map(s => [s.id, s]));
+  const map = new Map();   // sessionId -> [friend,...]
+  for (const f of state.friends) {
+    if (f.hidden) continue;
+    for (const pid of (f.picks || [])) if (byId.has(pid)) { if (!map.has(pid)) map.set(pid, []); map.get(pid).push(f); }
+  }
+  state._friendBySession = map;
+  return [...map.keys()].map(id => byId.get(id)).filter(passesFilter);
+}
+function friendsOf(id) { return (state._friendBySession && state._friendBySession.get(id)) || []; }
 function filterActive() {
   const f = state.filter;
   return f.tracks.inc.size || f.tracks.exc.size || f.locations.inc.size || f.locations.exc.size || f.text;
@@ -223,7 +246,7 @@ function render() {   // draws the calendar (column) view only
   let contentW, place; // place(ev) -> {left,width} in body coords (0-based, excl gutter)
   let laneHeads = [];
 
-  if (state.scope === "mine") {
+  if (state.scope !== "all") {   // packed columns for My Schedule and Friends; room lanes only for Everything
     const clusters = packClusters(list);
     const maxCols = Math.max(1, ...clusters.map(c => c.cols));
     contentW = Math.max(avail, maxCols * state.settings.minWidth);
@@ -317,13 +340,16 @@ function render() {   // draws the calendar (column) view only
     const pos = state.scope === "all" ? place(ev, rec.lane) : place(ev);
     if (!pos) continue;
     const top = yFor(ev._s), hgt = Math.max(16, yFor(ev._e) - yFor(ev._s));
-    const node = ce("div", "ev" + (state.picks.has(ev.id) ? " mine" : "") + (hgt < 30 ? " short" : ""));
+    const fr = state.scope === "friends" ? friendsOf(ev.id) : null;
+    const node = ce("div", "ev" + (state.scope !== "friends" && state.picks.has(ev.id) ? " mine" : "") + (hgt < 30 ? " short" : ""));
     node.style.cssText += `top:${top}px;left:${pos.left}px;width:${pos.width - 3}px;height:${hgt - 3}px;`;
+    if (fr && fr.length) node.style.borderLeftColor = fr[0].color;
     const t = ce("div", "ev-t"); t.textContent = ev.name; node.appendChild(t);
     const m = ce("div", "ev-m");
-    m.textContent = state.scope === "all" ? fmtTime(ev._s) : (roomName(ev) ? `${fmtTime(ev._s)} · ${roomName(ev)}` : fmtTime(ev._s));
+    if (fr) m.textContent = `${fmtTime(ev._s)} · ${fr.map(f => f.label).join(", ")}`;
+    else m.textContent = state.scope === "all" ? fmtTime(ev._s) : (roomName(ev) ? `${fmtTime(ev._s)} · ${roomName(ev)}` : fmtTime(ev._s));
     node.appendChild(m);
-    if (state.picks.has(ev.id)) { const st = ce("span", "star"); st.textContent = "★"; node.appendChild(st); }
+    if (state.scope !== "friends" && state.picks.has(ev.id)) { const st = ce("span", "star"); st.textContent = "★"; node.appendChild(st); }
     node.addEventListener("click", () => openDetail(ev));
     efrag.appendChild(node);
   }
@@ -561,7 +587,8 @@ function showOverlay(sel) {
   if (sel === "#detail") $("#scrim").hidden = false;
 }
 function closeOverlay() {
-  for (const s of ["#filterPanel", "#changesPanel", "#settingsPanel", "#detail", "#friendsPanel", "#drawer"]) {
+  if (typeof stopCamera === "function") stopCamera();
+  for (const s of ["#filterPanel", "#changesPanel", "#settingsPanel", "#detail", "#friendsPanel", "#friendListPanel", "#drawer"]) {
     const el = $(s); if (el) { el.hidden = true; el.setAttribute("aria-hidden", "true"); }
   }
   $("#scrim").hidden = true;
@@ -671,14 +698,22 @@ function renderList() {
   host.appendChild(frag);
 }
 function listRow(s) {
-  const row = ce("div", "lrow" + (state.picks.has(s.id) ? " mine" : ""));
+  const fr = state.scope === "friends" ? friendsOf(s.id) : null;
+  const row = ce("div", "lrow" + (state.scope !== "friends" && state.picks.has(s.id) ? " mine" : ""));
+  if (fr && fr.length) row.style.borderLeft = `4px solid ${fr[0].color}`;
   const t = ce("div", "lrow-t"); t.innerHTML = `<div>${fmtTime(s._s)}</div><div class="muted">${fmtTime(s._e)}</div>`;
   const main = ce("div", "lrow-main");
   const nm = ce("div", "lrow-nm"); nm.textContent = s.name; main.appendChild(nm);
-  const meta = ce("div", "lrow-meta"); meta.textContent = [roomName(s), trackNames(s).join(", ")].filter(Boolean).join(" · "); main.appendChild(meta);
-  const star = ce("button", "lrow-star"); star.textContent = state.picks.has(s.id) ? "★" : "☆"; star.setAttribute("aria-label", "Toggle star");
-  star.addEventListener("click", ev => { ev.stopPropagation(); togglePick(s.id); });
-  row.append(t, main, star);
+  const meta = ce("div", "lrow-meta");
+  meta.textContent = fr ? `${roomName(s) ? roomName(s) + " · " : ""}${fr.map(f => f.label).join(", ")}`
+    : [roomName(s), trackNames(s).join(", ")].filter(Boolean).join(" · ");
+  main.appendChild(meta);
+  row.append(t, main);
+  if (state.scope !== "friends") {
+    const star = ce("button", "lrow-star"); star.textContent = state.picks.has(s.id) ? "★" : "☆"; star.setAttribute("aria-label", "Toggle star");
+    star.addEventListener("click", ev => { ev.stopPropagation(); togglePick(s.id); });
+    row.appendChild(star);
+  }
   row.addEventListener("click", () => openDetail(s));
   return row;
 }
@@ -841,6 +876,17 @@ function wire() {
   $("#btnImport").addEventListener("click", () => $("#importFile").click());
   $("#importFile").addEventListener("change", e => { if (e.target.files[0]) importFile(e.target.files[0]); e.target.value = ""; });
 
+  // friends
+  $("#btnAddFriend").addEventListener("click", () => { renderMyQr(); $("#addForm").hidden = true; $("#scanMsg").textContent = ""; state.pendingPicks = null; showOverlay("#friendsPanel"); });
+  $("#btnFriendList").addEventListener("click", () => { renderFriendList(); showOverlay("#friendListPanel"); });
+  $("#friendsClose").addEventListener("click", () => { stopCamera(); closeOverlay(); });
+  $("#friendListClose").addEventListener("click", closeOverlay);
+  $("#btnScanCam").addEventListener("click", startCamera);
+  $("#btnScanStop").addEventListener("click", stopCamera);
+  $("#btnScanImg").addEventListener("click", () => $("#qrFile").click());
+  $("#qrFile").addEventListener("change", async e => { const file = e.target.files[0]; e.target.value = ""; if (!file) return; $("#scanMsg").textContent = "Reading image…"; const data = await decodeImageFile(file); if (data) onQrDecoded(data); else $("#scanMsg").textContent = "No QR code found in that image."; });
+  $("#btnSaveFriend").addEventListener("click", saveFriendFromForm);
+
   // overlays
   $("#detailClose").addEventListener("click", closeOverlay);
   $("#scrim").addEventListener("click", closeOverlay);
@@ -873,7 +919,6 @@ function renderActive() {
   $("#listView").hidden = !list;
   $("#mapView").hidden = v !== "maps";
   if (v === "maps") { renderMap(); return; }
-  if (typeof renderFriends === "function" && v === "friends" && !list) { renderFriends(); return; }
   if (list) renderList(); else render();
 }
 function setScope(s) {
@@ -884,10 +929,10 @@ function setScope(s) {
   $("#viewModeToggle").hidden = !sched;
   $("#searchRow").hidden = !sched;
   $("#btnFilter").hidden = !sched;
-  $("#dayBar").hidden = !sched;
+  $("#dayBar").hidden = !sched || s === "friends";
   $("#mapSelector").hidden = s !== "maps";
+  $("#friendsBar").hidden = s !== "friends";
   $("#btnNow").style.display = sched ? "" : "none";
-  if (typeof onScopeChange === "function") onScopeChange(s);
   renderActive();
 }
 
@@ -984,6 +1029,107 @@ function buildCustomRange() {
   $("#customRange").hidden = $("#changesRange").value !== "custom";
 }
 
+/* ---------- friends (QR swap, no server) ---------- */
+function encodePicks(ids) { return FRIEND_PREFIX + [...ids].join(","); }
+function decodePicks(text) {
+  if (typeof text !== "string" || text.indexOf(FRIEND_PREFIX) !== 0) return null;
+  const body = text.slice(FRIEND_PREFIX.length).trim();
+  return body ? body.split(",").map(x => x.trim()).filter(Boolean) : [];
+}
+function assignFriendColor() {
+  const used = new Set(state.friends.map(f => f.color));
+  const free = FRIEND_PALETTE.filter(c => !used.has(c));
+  return free.length ? free[Math.floor(Math.random() * free.length)] : FRIEND_GRAY;
+}
+function addFriend(label, picks) {
+  const f = { id: "f" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), label: label || "Friend", color: assignFriendColor(), picks: picks || [], hidden: false };
+  state.friends.push(f); saveFriends(); return f;
+}
+function removeFriend(id) { state.friends = state.friends.filter(f => f.id !== id); saveFriends(); renderFriendList(); if (state.scope === "friends") renderActive(); }
+function renameFriend(id, label) { const f = state.friends.find(x => x.id === id); if (f) { f.label = label; saveFriends(); if (state.scope === "friends") renderActive(); } }
+function recolorFriend(id, color) { const f = state.friends.find(x => x.id === id); if (f) { f.color = color; saveFriends(); renderFriendList(); if (state.scope === "friends") renderActive(); } }
+function toggleFriendHidden(id) { const f = state.friends.find(x => x.id === id); if (f) { f.hidden = !f.hidden; saveFriends(); renderFriendList(); if (state.scope === "friends") renderActive(); } }
+function cycleFriendColor(id) { const f = state.friends.find(x => x.id === id); if (!f) return; const i = FRIEND_PALETTE.indexOf(f.color); recolorFriend(id, FRIEND_PALETTE[(i + 1) % FRIEND_PALETTE.length]); }
+
+function renderMyQr() {
+  const el = $("#myQr"); if (!el) return; el.innerHTML = "";
+  if (!state.picks.size) { el.innerHTML = '<div class="muted small">Star some events first — your code shares your picks.</div>'; return; }
+  try { const qr = qrcode(0, "M"); qr.addData(encodePicks(state.picks)); qr.make(); el.innerHTML = qr.createSvgTag({ cellSize: 5, margin: 2 }); }
+  catch (e) { el.innerHTML = '<div class="muted small">Couldn\u2019t render the code (' + e.message + ').</div>'; }
+}
+async function decodeFromCanvas(canvas) {
+  if (window.BarcodeDetector) {
+    try { const det = new BarcodeDetector({ formats: ["qr_code"] }); const codes = await det.detect(canvas); if (codes && codes.length) return codes[0].rawValue; } catch {}
+  }
+  if (window.jsQR) { const ctx = canvas.getContext("2d"); const img = ctx.getImageData(0, 0, canvas.width, canvas.height); const r = jsQR(img.data, img.width, img.height); if (r) return r.data; }
+  return null;
+}
+function decodeImageFile(file) {
+  return new Promise(res => {
+    const url = URL.createObjectURL(file), im = new Image();
+    im.onload = async () => {
+      const max = 1200, scale = Math.min(1, max / Math.max(im.width, im.height));
+      const c = document.createElement("canvas"); c.width = Math.round(im.width * scale); c.height = Math.round(im.height * scale);
+      c.getContext("2d").drawImage(im, 0, 0, c.width, c.height); URL.revokeObjectURL(url);
+      res(await decodeFromCanvas(c));
+    };
+    im.onerror = () => { URL.revokeObjectURL(url); res(null); };
+    im.src = url;
+  });
+}
+let camStream = null, camRAF = 0;
+async function startCamera() {
+  const video = $("#scanVideo"); $("#scanArea").hidden = false; $("#scanMsg").textContent = "Point the camera at a friend\u2019s code…";
+  try { camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } }); }
+  catch { $("#scanMsg").textContent = "Couldn\u2019t open the camera — try Load QR from image instead."; $("#scanArea").hidden = true; return; }
+  video.srcObject = camStream; try { await video.play(); } catch {}
+  const c = document.createElement("canvas");
+  const tick = async () => {
+    if (!camStream) return;
+    if (video.videoWidth) { c.width = video.videoWidth; c.height = video.videoHeight; c.getContext("2d").drawImage(video, 0, 0); const data = await decodeFromCanvas(c); if (data) { onQrDecoded(data); return; } }
+    camRAF = requestAnimationFrame(tick);
+  };
+  camRAF = requestAnimationFrame(tick);
+}
+function stopCamera() {
+  if (camRAF) cancelAnimationFrame(camRAF); camRAF = 0;
+  if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
+  const a = $("#scanArea"); if (a) a.hidden = true;
+}
+function onQrDecoded(text) {
+  stopCamera();
+  const picks = decodePicks(text);
+  if (!picks) { $("#scanMsg").textContent = "That doesn\u2019t look like a MAGSched code."; return; }
+  state.pendingPicks = picks;
+  $("#scanMsg").textContent = `Found ${picks.length} event${picks.length === 1 ? "" : "s"}. Name this friend to add them.`;
+  $("#addForm").hidden = false; const fn = $("#friendName"); fn.value = ""; setTimeout(() => fn.focus(), 30);
+}
+function saveFriendFromForm() {
+  if (!state.pendingPicks) return;
+  const f = addFriend($("#friendName").value.trim() || "Friend", state.pendingPicks);
+  state.pendingPicks = null; $("#addForm").hidden = true; $("#scanMsg").textContent = "";
+  renderFriendList(); if (state.scope === "friends") renderActive();
+  toast(`Added ${f.label}.`);
+}
+function renderFriendList() {
+  const el = $("#friendRows"); if (!el) return; el.innerHTML = "";
+  if (!state.friends.length) { el.innerHTML = '<div class="muted small">No friends yet. Use "Add friend" to scan or load a code.</div>'; return; }
+  for (const f of state.friends) {
+    const row = ce("div", "friend-row");
+    const sw = ce("button", "friend-sw"); sw.style.background = f.color; sw.title = "Change color";
+    sw.addEventListener("click", () => cycleFriendColor(f.id));
+    const name = ce("input", "friend-name"); name.value = f.label;
+    name.addEventListener("change", () => renameFriend(f.id, name.value.trim() || "Friend"));
+    const cnt = ce("div", "friend-cnt muted small"); cnt.textContent = (f.picks ? f.picks.length : 0) + " picks";
+    const vis = ce("button", "friend-vis"); vis.textContent = f.hidden ? "Show" : "Hide";
+    vis.addEventListener("click", () => toggleFriendHidden(f.id));
+    const del = ce("button", "friend-del"); del.textContent = "Remove";
+    del.addEventListener("click", () => { if (del.dataset.c) removeFriend(f.id); else { del.dataset.c = "1"; del.textContent = "Confirm"; } });
+    row.append(sw, name, cnt, vis, del);
+    el.appendChild(row);
+  }
+}
+
 /* ---------- init ---------- */
 async function init() {
   calEl = $("#calendar");
@@ -1010,4 +1156,5 @@ if (typeof module !== "undefined" && module.exports) module.exports = { packClus
   adopt, render, renderActive, renderList, setViewMode, isSchedule, buildFilterUI, renderFilterResults, renderFilterActive,
   openDetail, setScope, renderChanges, buildCustomRange, visibleSessions, passesFilter, state,
   snapsEqual, compactKeep,
+  encodePicks, decodePicks, addFriend, assignFriendColor, friendsVisibleSessions, friendsOf, renderFriendList,
   _injectSnaps: a => { state.snapshots = a; } };

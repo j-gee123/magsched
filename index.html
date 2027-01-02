@@ -32,6 +32,10 @@
   <div class="row2">
     <div id="dayBar" class="daybar"></div>
     <div id="mapSelector" class="daybar" hidden></div>
+    <div id="friendsBar" class="friendsbar" hidden>
+      <button id="btnAddFriend" class="fbar-btn">+ Add friend</button>
+      <button id="btnFriendList" class="fbar-btn ghost">Friend list</button>
+    </div>
     <div class="zoomwrap">
       <button id="btnNow" class="now-btn" title="Jump to now">Now</button>
     </div>
@@ -47,6 +51,7 @@
   <div class="nav-div"></div>
   <button class="nav-item" id="navChangelog">Change Log<span id="changesBadge" class="badge" hidden>0</span></button>
   <button class="nav-item" id="navSettings">Settings</button>
+  <button class="nav-item" id="navFriends">Friends</button>
 </nav>
 
 <main id="main">
@@ -160,8 +165,43 @@
   </div>
 </div>
 
+<!-- Add friend -->
+<div id="friendsPanel" class="panel" hidden aria-hidden="true">
+  <div class="panel-head"><strong>Add a friend</strong><button id="friendsClose" class="icon-btn" aria-label="Close">✕</button></div>
+  <div class="panel-body">
+    <div class="field">
+      <span>Your code</span>
+      <div class="muted small">Have a friend scan this, or send them a screenshot of it.</div>
+      <div id="myQr" class="myqr"></div>
+    </div>
+    <div class="field">
+      <span>Add a friend's code</span>
+      <button id="btnScanCam" class="wide-btn">Scan with camera</button>
+      <button id="btnScanImg" class="wide-btn ghost">Load QR from image…</button>
+      <input id="qrFile" type="file" accept="image/*" hidden>
+      <div id="scanArea" class="scan-area" hidden>
+        <video id="scanVideo" playsinline muted></video>
+        <button id="btnScanStop" class="wide-btn ghost">Stop camera</button>
+      </div>
+      <div id="addForm" hidden>
+        <label class="field"><span>Name this friend</span><input id="friendName" type="text" placeholder="e.g. Sam" autocomplete="off"></label>
+        <button id="btnSaveFriend" class="wide-btn">Save friend</button>
+      </div>
+      <div id="scanMsg" class="muted small"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Friend list -->
+<div id="friendListPanel" class="panel" hidden aria-hidden="true">
+  <div class="panel-head"><strong>Friends</strong><button id="friendListClose" class="icon-btn" aria-label="Close">✕</button></div>
+  <div class="panel-body"><div id="friendRows" class="friend-rows"></div></div>
+</div>
+
 <div id="toast" class="toast" hidden></div>
 
+<script src="vendor/qrcode-generator.js"></script>
+<script src="vendor/jsqr.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

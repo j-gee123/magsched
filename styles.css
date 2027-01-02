@@ -263,3 +263,25 @@ code{background:var(--panel2); padding:1px 5px; border-radius:5px; font-size:12p
 .filter-opt.inc .fo-mark{color:var(--chip-on)}
 .filter-opt.exc .fo-mark{color:var(--accent)}
 .filter-opt.exc .fo-name{text-decoration:line-through; color:var(--muted)}
+
+/* ===== Friends ===== */
+.friendsbar{display:flex; gap:8px; flex:1 1 auto; overflow-x:auto; scrollbar-width:none}
+.friendsbar::-webkit-scrollbar{display:none}
+.fbar-btn{flex:0 0 auto; border:1px solid var(--line); background:var(--accent); color:#fff;
+  font-weight:600; border-radius:8px; padding:7px 12px; font-size:13px}
+.fbar-btn.ghost{background:var(--panel2); color:var(--text)}
+.myqr{display:flex; justify-content:center; padding:12px; background:#fff; border-radius:12px; margin-top:4px}
+.myqr svg{width:min(60vw,240px); height:auto; display:block}
+.myqr .muted{color:#555}
+.scan-area{display:flex; flex-direction:column; gap:8px; margin-top:8px}
+.scan-area video{width:100%; border-radius:12px; background:#000; max-height:46vh; object-fit:cover}
+#addForm{margin-top:8px; display:flex; flex-direction:column; gap:8px}
+.friend-rows{display:flex; flex-direction:column; gap:8px}
+.friend-row{display:flex; align-items:center; gap:8px}
+.friend-sw{flex:0 0 auto; width:26px; height:26px; border-radius:50%; border:2px solid var(--line); cursor:pointer}
+.friend-name{flex:1 1 auto; min-width:0; background:var(--panel2); border:1px solid var(--line);
+  color:var(--text); border-radius:8px; padding:8px 10px; font-size:15px}
+.friend-cnt{flex:0 0 auto}
+.friend-vis,.friend-del{flex:0 0 auto; border:1px solid var(--line); background:var(--panel2);
+  color:var(--text); border-radius:8px; padding:7px 9px; font-size:12px; font-weight:600}
+.friend-del{color:var(--accent)}
